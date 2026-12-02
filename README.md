@@ -524,7 +524,7 @@ Then copy `longshot_shaders.bin`, `prompts/` and the contents of `title/` into `
 
 ## Credits
 
-**This port** by [vladimir (rimidalv333)](https://github.com/rimidalv333) - developed with the help of Claude (Anthropic).
+**This port** by [vladimir (rimidalv333)](https://github.com/rimidalv333) - developed with the help of Claude (Anthropic) & Neon (Gemini).
 
 **Upstream and the projects ported from**
 
