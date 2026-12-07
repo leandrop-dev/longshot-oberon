@@ -47,18 +47,13 @@ extern "C" uint64_t hos_ps5_direct_room(void);  // (FVG1: host/ps5/win32_ps5.c, 
 #include "vk_gprof.h"
 #include "vk_texture.h"
 #include "vk_temporal.h"   // (FX1: temporal_fx_mask, the frame's additive effects)
-#ifdef LONGSHOT_LSFG
-#include <sys/stat.h>
-#include "lsfg_backend.h"   // (Lossless Scaling's frame generation: gpu/vk/lsfg over third_party/lsfg, ps5/build.py)
+#include <vk_mem_alloc.h>
 namespace mkwvk {
 extern VmaAllocator vma;   // (vk_vma.cpp)
 }
-extern "C" int hos_oot_camera(double* yaw, double* pitch, int64_t* frame, int64_t* now);   // (LS2/LS3: host/hos_main.c)
-#endif
 
 #include "vk_builtin_spv.h"   // (RX_VK_SHADER_DIR)
 #include "shaders/fg_copy_comp_spv.h"
-#include "shaders/fg_edge_comp_spv.h"   // (LS2: LSFG's edge band, fg_edge.comp)
 #include "shaders/fg_flow_comp_spv.h"
 #include "shaders/fg_luma_comp_spv.h"
 #include "shaders/fg_median_comp_spv.h"
@@ -578,225 +573,6 @@ bool neural_frames(VkCommandBuffer cmd, int set, int prev, int cur, int n, const
 }
 #endif
 
-#ifdef LONGSHOT_LSFG
-// (2026-11-27, LS1) Lossless Scaling's frame generation (LSFG), from the player's own Lossless.dll: gpu/vk/lsfg over
-// third_party/lsfg, ported from heydemoura/PS5_Longshot e96fe315 (#21), which took it from PS5SX2, Eden and lsfg-vk.
-// Its chain takes every frame of the game in order and, from the third since a reset, makes the frame between the last two
-// at 1/4, 1/3, 1/2, 2/3 or 3/4 of the way: the made frames of 2x to 4x, in place of PS5_MihawkGen's and of the block
-// matching. Auto and 5x and up stay with those. Opt-in for a test: RX_VK_LSFG=1. RX_VK_LSFG_DIR=<folder>: where
-// Lossless.dll is (default /app0/lossless). RX_VK_LSFG_FLOW=<0.25 to 1>: the optical flow's share of the frame's size
-// (default 0.5 above 1920x1080, else 1).
-struct Lsfg {
-    lsfg::Backend* be = nullptr;
-    bool tried = false;
-    lsfg::ShaderModules modules;
-    uint64_t fed = 0, taken = 0;
-    double off = 0;   // (how far the made frames' moments were from the ones asked, summed)
-    uint64_t turned = 0, edged = 0;   // (LS2: sets left to the other generators in a fast turn; frames given the edge band)
-    uint64_t away = 0;   // (LS3: game frames away from gameplay: menus, the title, cutscenes without Link)
-    bool was_on = false;   // (LS3: the chain was fed the frame before: a frame after a pause starts it again)
-    double pitch = 0, pitch_lo = 0, pitch_sum = 0;   // (LS3: the camera's pitch now, its lowest and sum since the last line)
-    uint64_t pitch_n = 0;
-    Pipe edge;   // (LS2: fg_edge.comp)
-} lsfgen;
-
-void pass(VkCommandBuffer cmd, const Pipe& p, std::initializer_list<std::pair<VkImageView, VkSampler>> bindings,
-          uint32_t w, uint32_t h, const void* push, uint32_t push_bytes);   // (below)
-
-float lsfg_env(const char* name, float def, float lo, float hi) {
-    const char* e = getenv(name);
-    return e && *e ? std::clamp((float)atof(e), lo, hi) : def;
-}
-
-/// (2026-11-28, LS2) A fast camera turn: LSFG's optical flow cannot follow the whole picture moving that far between two of
-/// the game's frames and its frames smear, so while the camera's yaw changes by more than RX_VK_LSFG_TURN degrees a game
-/// frame (default 8, about 240 a second at 30; 0 off) and for RX_VK_LSFG_TURN_HOLD frames after (default 2), the frames
-/// between are left to the other generators (PS5_MihawkGen, or the block matching with RX_VK_MIHAWKGEN=0). The yaw is read
-/// by the host at Link's updates (host/hos_main.c): away from gameplay (title, cutscenes without Link) nothing switches.
-bool lsfg_turning() {
-    static const float limit = lsfg_env("RX_VK_LSFG_TURN", 8.0f, 0.0f, 180.0f);
-    static const int hold_frames = (int)lsfg_env("RX_VK_LSFG_TURN_HOLD", 2.0f, 0.0f, 60.0f);
-    static double last_yaw = 0;
-    static int64_t last_frame = -1;
-    static int hold = 0;
-    if (limit <= 0) return false;
-    double yaw, pitch;
-    int64_t frame, now;
-    bool fast = false;
-    if (hos_oot_camera(&yaw, &pitch, &frame, &now) && frame != last_frame) {
-        if (last_frame >= 0 && frame > last_frame && frame - last_frame <= 8) {
-            double d = std::fmod(yaw - last_yaw + 540.0, 360.0) - 180.0;
-            fast = std::fabs(d) / (double)(frame - last_frame) > limit;
-        }
-        last_yaw = yaw, last_frame = frame;
-    }
-    if (fast) hold = hold_frames + 1;
-    if (hold > 0) {
-        hold--;
-        return true;
-    }
-    return false;
-}
-
-/// (2026-11-28, LS3) Gameplay: Link was updated (host/hos_main.c reads the camera then) within the last
-/// RX_VK_LSFG_GAMEPLAY_FRAMES of the game's frames (default 6). Away from it (the title and its menus, file select, the
-/// pause menu, cutscenes without Link) LSFG makes no frames: the menus' animated text and logos are not motion it can
-/// follow and came out scrambled; the other generators keep what does not move still. Also keeps the camera's pitch.
-bool lsfg_gameplay() {
-    static const int64_t within = (int64_t)lsfg_env("RX_VK_LSFG_GAMEPLAY_FRAMES", 6.0f, 1.0f, 600.0f);
-    double yaw, pitch;
-    int64_t frame, now;
-    if (!hos_oot_camera(&yaw, &pitch, &frame, &now) || now - frame > within) return false;
-    lsfgen.pitch = pitch;
-    if (lsfgen.pitch_n == 0 || pitch < lsfgen.pitch_lo) lsfgen.pitch_lo = pitch;
-    lsfgen.pitch_sum += pitch, lsfgen.pitch_n++;
-    return true;
-}
-
-/// (2026-11-28, LS2) The edge band: what comes into view at the picture's edges was in neither of the two frames' places,
-/// and LSFG blends it there; the grass at the bottom, nearest the camera, moves the most. The game's newest frame is faded
-/// in toward the edges (fg_edge.comp): as it is within RX_VK_LSFG_EDGE percent of the width at the left, right and top
-/// (default 3; 0 off) and RX_VK_LSFG_EDGE_BOTTOM percent of the height at the bottom (default 10), then into LSFG's frame
-/// over RX_VK_LSFG_EDGE_FEATHER pixels (default 64), so there is no line where the two meet. The edges move at the game's
-/// rate, the middle at LSFG's.
-void lsfg_edge(VkCommandBuffer cmd, VkImageView out, int cur) {
-    static const float pct = lsfg_env("RX_VK_LSFG_EDGE", 3.0f, 0.0f, 20.0f);
-    static const float bottom_pct = lsfg_env("RX_VK_LSFG_EDGE_BOTTOM", 10.0f, 0.0f, 40.0f);
-    static const float feather = lsfg_env("RX_VK_LSFG_EDGE_FEATHER", 64.0f, 1.0f, 400.0f);
-    // (LS3) Looking down into the ground, all of the picture's lower part is near and fast: from RX_VK_LSFG_DOWN_FROM
-    // degrees below level (default 15) to RX_VK_LSFG_DOWN_FULL (default 40) the bottom band grows by up to
-    // RX_VK_LSFG_EDGE_DOWN percent of the height (default 30) and the side bands by half that of the width
-    static const float down_from = lsfg_env("RX_VK_LSFG_DOWN_FROM", 15.0f, 0.0f, 89.0f);
-    static const float down_full = std::max(down_from + 1.0f, lsfg_env("RX_VK_LSFG_DOWN_FULL", 40.0f, 1.0f, 90.0f));
-    static const float down_pct = lsfg_env("RX_VK_LSFG_EDGE_DOWN", 30.0f, 0.0f, 60.0f);
-    const float f = std::clamp((float)(-lsfgen.pitch - down_from) / (down_full - down_from), 0.0f, 1.0f);
-    if (!lsfgen.edge.pipe || (pct <= 0 && bottom_pct <= 0 && f * down_pct <= 0)) return;
-    const float side = fg.w * (pct + f * down_pct * 0.5f) / 100.0f;
-    const float pc[4] = {side, fg.w * pct / 100.0f, fg.h * (bottom_pct + f * down_pct) / 100.0f, feather};
-    pass(cmd, lsfgen.edge, {{fg.frames[cur].view, fg.nearest}, {out, VK_NULL_HANDLE}}, fg.w, fg.h, pc, sizeof pc);
-    lsfgen.edged++;
-}
-
-bool lsfg_wanted() {
-    static const bool on = []() { const char* e = getenv("RX_VK_LSFG"); return e && e[0] && e[0] != '0'; }();
-    return on;
-}
-
-void lsfg_drop() {   // (with drop_size: the device is idle)
-    drop_pipe(lsfgen.edge);
-    delete lsfgen.be;
-    lsfgen.be = nullptr;
-    lsfgen.tried = false;
-}
-
-std::vector<const char*> lsfg_dirs() {
-#ifdef __PROSPERO__
-    return {getenv("RX_VK_LSFG_DIR"), "/app0/lossless", "/data/prosperoeden/user/lossless"};
-#else
-    return {getenv("RX_VK_LSFG_DIR"), "lossless"};
-#endif
-}
-
-bool lsfg_ready() {   // (after ensure_size: the chain is made for the frames' size)
-    if (!lsfg_wanted()) return false;
-    if (lsfgen.tried) return lsfgen.be != nullptr;
-    lsfgen.tried = true;
-    if (lsfgen.modules.empty()) {
-        lsfg::LosslessStatus status = lsfg::LosslessStatus::NotInstalled;
-        for (const char* dir : lsfg_dirs()) {
-            if (!dir) continue;
-            const std::string used = lsfg::FindLosslessDll(dir);
-            uint64_t size = 0;
-            status = lsfg::LoadShaderModules(used, lsfgen.modules, &size);
-            if (status == lsfg::LosslessStatus::Ok) {
-                logf("vk: LSFG: %zu shaders from %s (%llu bytes)", lsfgen.modules.size(), used.c_str(), (unsigned long long)size);
-                break;
-            }
-            logf("vk: LSFG: %s: %s", used.c_str(), lsfg::LosslessStatusText(status));
-            lsfgen.modules.clear();
-        }
-        if (status != lsfg::LosslessStatus::Ok) {
-            logf("vk: LSFG: no Lossless.dll to read the shaders from: the other generators make the frames");
-            return false;
-        }
-    }
-    float flow = (uint64_t)fg.w * fg.h > 1920ull * 1080ull ? 0.5f : 1.0f;
-    if (const char* e = getenv("RX_VK_LSFG_FLOW")) flow = std::clamp((float)atof(e), 0.25f, 1.0f);
-    std::string error;
-    lsfg::Backend* be = new lsfg::Backend;
-    if (!be->Create(dev.physical, dev.device, vma, lsfgen.modules, fg.w, fg.h, VK_FORMAT_R8G8B8A8_UNORM, flow, error)) {
-        logf("vk: LSFG: %s: the other generators make the frames", error.c_str());
-        delete be;
-        return false;
-    }
-    lsfgen.be = be;
-    if (!make_pipe(lsfgen.edge, BUILTIN_SPV_ARGS(FG_EDGE_COMP_SPV),
-                   {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}, 16))
-        logf("vk: LSFG: the edge band's pipeline was not made: no edge band");
-    logf("vk: LSFG: Lossless Scaling's shaders make the frames between the game's (%ux%u, flow %.2f; %s)", fg.w, fg.h, flow,
-         be->Notes().c_str());
-    return true;
-}
-
-void lsfg_layout(VkCommandBuffer cmd, VkImage image, VkImageLayout from) {   // (to GENERAL, what the chain starts from)
-    VkImageMemoryBarrier2 b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
-    b.srcStageMask = b.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
-    b.srcAccessMask = b.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
-    b.oldLayout = from;
-    b.newLayout = VK_IMAGE_LAYOUT_GENERAL;
-    b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-    b.image = image;
-    b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-    VkDependencyInfo d{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
-    d.imageMemoryBarrierCount = 1;
-    d.pImageMemoryBarriers = &b;
-    vkCmdPipelineBarrier2(cmd, &d);
-}
-
-/// The game's frame fg.frames[cur] into the chain, every present and in order (blend false: the chain starts again); true
-/// when the chain has the two frames it makes frames between
-bool lsfg_feed(VkCommandBuffer cmd, int cur, bool blend) {
-    if (!lsfg_ready()) return false;
-    if (!blend) lsfgen.be->Reset();
-    const VkImage in = lsfgen.be->FrameImage();
-    lsfg_layout(cmd, in, VK_IMAGE_LAYOUT_UNDEFINED);   // (whatever the chain's passes left it in: all of it is written here)
-    const VkImageCopy c{{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0}, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0},
-                        {fg.w, fg.h, 1}};
-    vkCmdCopyImage(cmd, fg.frames[cur].image, VK_IMAGE_LAYOUT_GENERAL, in, VK_IMAGE_LAYOUT_GENERAL, 1, &c);
-    full_barrier(cmd);
-    ::mkwvk::rec::boundary(::mkwvk::rec::B_DIRECT);   // (the chain records into cmd directly, outside vk_work.h)
-    const bool made = lsfgen.be->RecordShared(cmd);
-    note_work();   // (the chain's dispatches are not counted: the barriers after them are not left out)
-    full_barrier(cmd);
-    if (++lsfgen.fed % 600 == 0) {
-        logf("vk: LSFG: %llu frames made in the last 600 of the game's, %.3f of a frame from their moments on average; "
-             "%llu of the game's frames in a fast turn left to the other generators (RX_VK_LSFG_TURN), %llu made frames "
-             "with the edge band (RX_VK_LSFG_EDGE), %llu away from gameplay; the camera's pitch %.1f on average, %.1f at "
-             "its lowest (degrees, - down)",
-             (unsigned long long)lsfgen.taken, lsfgen.taken ? lsfgen.off / (double)lsfgen.taken : 0.0,
-             (unsigned long long)lsfgen.turned, (unsigned long long)lsfgen.edged, (unsigned long long)lsfgen.away,
-             lsfgen.pitch_n ? lsfgen.pitch_sum / (double)lsfgen.pitch_n : 0.0, lsfgen.pitch_lo);
-        lsfgen.taken = 0, lsfgen.off = 0, lsfgen.turned = 0, lsfgen.edged = 0, lsfgen.away = 0;
-        lsfgen.pitch_sum = 0, lsfgen.pitch_n = 0;
-    }
-    return made;
-}
-
-/// The frame at t of the way between the last two (after lsfg_feed said true; the chain's nearest moment) into a set's
-/// frame, w x h R8G8B8A8 in GENERAL
-void lsfg_take(VkCommandBuffer cmd, VkImage out, float t) {
-    ::mkwvk::rec::boundary(::mkwvk::rec::B_DIRECT);   // (the chain records into cmd directly, outside vk_work.h)
-    lsfgen.off += std::fabs(lsfgen.be->RecordGeneration(cmd, t) - t);
-    note_work();
-    full_barrier(cmd);
-    const VkImageCopy c{{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0}, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0},
-                        {fg.w, fg.h, 1}};
-    vkCmdCopyImage(cmd, lsfgen.be->OutputImage(), VK_IMAGE_LAYOUT_GENERAL, out, VK_IMAGE_LAYOUT_GENERAL, 1, &c);
-    full_barrier(cmd);
-    lsfgen.taken++;
-}
-#endif
-
 // (FP1) The pyramid's images, with the frames' (drop_size, ensure_size)
 void pyr_drop_images() {
     for (int i = 0; i < 2; i++) drop_img(pyr.l1[i]), drop_img(pyr.l2[i]);
@@ -864,9 +640,6 @@ bool pyr_make(VkCommandBuffer cmd, uint32_t qw, uint32_t qh) {
 // Only after the display jobs and device have drained (ensure_size), or before any frame used these images.
 void drop_size() {
     pyr_drop_images();   // (FP1)
-#ifdef LONGSHOT_LSFG
-    lsfg_drop();
-#endif
 #ifdef HOOKSHOT_MIHAWKGEN
     neural_drop();
 #endif
@@ -3298,13 +3071,6 @@ bool framegen_record(VkCommandBuffer cmd, VkImageView src, uint32_t sw, uint32_t
         pyr_down(cmd, cur);   // (FP1)
         built_luma = true;
     }
-#ifdef LONGSHOT_LSFG
-    // (LS1: Lossless Scaling's chain, where it is on; LS3: in gameplay only, started again after a time away from it)
-    const bool lsfg_play = !auto_rate && lsfg_wanted() && lsfg_gameplay();
-    if (!auto_rate && lsfg_wanted() && !lsfg_play) lsfgen.away++;
-    const bool lsfg_mid = lsfg_play && lsfg_feed(cmd, cur, blend && lsfgen.was_on);
-    lsfgen.was_on = lsfg_play;
-#endif
     set->made = 0;
     set->shown = -1;
     if (fv_mode) {   // (FV1: the held-back frame made from this one and the one before it, scored; this one shown as it is)
@@ -3401,18 +3167,6 @@ bool framegen_record(VkCommandBuffer cmd, VkImageView src, uint32_t sw, uint32_t
     FgMaker maker = set->made ? FgMaker::Dlss : FgMaker::None;
     // (longshot) At 2x, AMD FSR 3.1's frame interpolation where it runs; it makes the midpoint only, so 3x and more (and Auto,
     // above) stay with the interpolation below, as does any present it does not take
-#ifdef LONGSHOT_LSFG
-    const bool lsfg_turn = lsfg_mid && blend && m > 1 && m <= 4 && lsfg_turning();   // (LS2: a fast turn: the others make them)
-    if (lsfg_turn) lsfgen.turned++;
-    if (set->made == 0 && lsfg_mid && !lsfg_turn && blend && m > 1 && m <= 4) {   // (LS1: 2x to 4x, each at the chain's moment nearest its own)
-        for (int k = 1; k < m; k++) {
-            lsfg_take(cmd, set->frame[k - 1].image, (float)k / (float)m);
-            lsfg_edge(cmd, set->frame[k - 1].view, cur);   // (LS2)
-        }
-        set->made = m - 1;
-        if (maker == FgMaker::None) maker = FgMaker::BuiltIn;   // (the menu's "by": the renderer's own, as far as it can say)
-    }
-#endif
 #ifdef HOOKSHOT_MIHAWKGEN
     if (set->made == 0 && blend && m > 1) {   // (PS5_MihawkGen's network first, where it is built in and makes them: neural_frames)
         float nt[kMaxMult];

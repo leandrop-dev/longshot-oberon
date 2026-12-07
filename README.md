@@ -61,7 +61,8 @@ by hand, with the base-console work described below on top.
 **What it is not.** It is not a fork of, and does not build on,
 [heydemoura/PS5_Longshot](https://github.com/heydemoura/PS5_Longshot). That project was initially aimed at the PS5 Pro (inherited from Mihawk's) and is a
 separate line of work. Two fixes are shared because both projects took them from Longshot (the voices' romfs paths,
-Longshot #1346, and the stepped character-shadow storage, Longshot #1256).
+Longshot #1346, and the stepped character-shadow storage, Longshot #1256), and the mutex index lookup (`HOS_MUTEX_IX`
+in `host/nn_os_sync.c`) was ported from `heydemoura/PS5_Longshot` PR #75 (based on `iaminto`'s ProsperoHookshot), credited below.
 
 ---
 
@@ -555,6 +556,7 @@ Then copy `longshot_shaders.bin`, `prompts/` and the contents of `title/` into `
 | [Longshot](https://git.magicbean.dev/MagicBeanDev/Longshot) | MagicBeanDev and contributors | The base: renderer, runtime and lifter, merged at v3.0.0-rc.4 (`53f96d78`). Ported by hand since, through rc.6–rc.8, v3.0.0, v3.1, v3.2.0 and the nightlies up to nightly-805: #341, #391, #446, #472, #637, #903, #910, #923, #924, #936, #943, #952, #977, #1031, #1091, #1150, #1158, #1162, #1167, #1188, #1209, #1220, #1222, #1235, #1241–#1244, #1248, #1250, #1251, #1255, #1256, #1346, #1402, #1418, #1422, #1462, #1478, #1484, #1553, #1555, #1564, #1594, #1603, #1617, #1632, #1635, #1662, #1663, #1683, #1763, #1781, #1814, #1828, #1844, #1866, #1870, #2015, #2194, #2258, #2343, #2366; in 2.0: the exact ASTC decoder (#2314), the heap retry handing a full model heap's build to its parent (#2452), the static shadow map at reduced size (#1367, 75% on the PS5), command recordings handed over instead of copied (#1780), replay progress from the last timeline read (#1994), the background-bank throttle (#1642, included, off by default), and BC1 for finer opaque ASTC after #521's approach. Also its hot-function list, its button-prompt generator, and its Steam Deck findings (late readbacks, #238) |
 | [Hookshot](https://git.notrexed.dev/Hookshot/Hookshot) | NotRexed and contributors | Longshot's own upstream; the a64-kit lifter and runtime (TOTKPort). The OptimizeChangeBank heap retry (`55d68e8cd6`, `65c1998222`) |
 | [PS5_Hookshot](https://github.com/mihawk-99/PS5_Hookshot) | Mihawk-99 | The starting point: the first PS5 Hookshot release (`ps5-v0.1.0-beta.2`) and its PS5 build and link |
+| [PS5_Longshot](https://github.com/heydemoura/PS5_Longshot) | heydemoura and contributors; mutex index idea by iaminto (ProsperoHookshot) | Mutex index lookup (PR #75, `HOS_MUTEX_IX` in `host/nn_os_sync.c`, after iaminto's ProsperoHookshot `3ed454af`) |
 | [PS5_Vulkan](https://github.com/mihawk-99/PS5_Vulkan) | Mihawk-99, BlackBearReloaded | The Vulkan bring-up on the PS5: the RADV link recipe, the clang wrapper, the title converter, `libc.prx` |
 | [PS5_Mesa](https://github.com/mihawk-99/PS5_Mesa) | Mihawk-99, on Mesa | RADV, Mesa's Vulkan driver, built for the console (`0f86253`) |
 | [PS5_MihawkGen](https://github.com/mihawk-99/PS5_MihawkGen) | Mihawk-99 | Frame generation, compiled in with its trained network |

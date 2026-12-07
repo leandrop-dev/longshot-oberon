@@ -1713,12 +1713,12 @@ int hos_oot_opening(Ctx *c, int mode) {
     return 0;
 }
 
-/* (2026-11-28, LS2) The gameplay camera's yaw at each update of Link, for frame generation's fast-turn switch
-   (gpu/vk/vk_framegen.cpp, RX_VK_LSFG_TURN): read only with RX_VK_LSFG on, through range-checked guest reads (the camera
+/* The gameplay camera's yaw and pitch at each update of Link, for frame generation's camera-motion tracking
+   (gpu/vk/vk_framegen.cpp): read only with RX_VK_FRAMEGEN on, through range-checked guest reads (the camera
    manager, its first camera, that camera's view: eye and look-at, as host/oot_state_tap.c's state_camera reads them),
    stamped with the game's present count. Only this function writes the two values; a reader can see a yaw with the
-   previous stamp, which only delays the switch by a frame. */
-static volatile uint64_t oot_camera_bits, oot_camera_pitch_bits;   /* (LS3: and the pitch, + up, - down) */
+   previous stamp, which only delays the reading by a frame. */
+static volatile uint64_t oot_camera_bits, oot_camera_pitch_bits;   /* (and the pitch, + up, - down) */
 static volatile int64_t oot_camera_frame = -1;
 static uint64_t oot_camera_u64(uint64_t a) {
     const void *p = a >= 0x100000 ? hos_guest_range(a, 8) : NULL;
@@ -1729,8 +1729,8 @@ static uint64_t oot_camera_u64(uint64_t a) {
 static void oot_camera_note(void) {
     static int on = -1;
     if (on < 0) {
-        const char *e = getenv("RX_VK_LSFG"), *g = getenv("RX_VK_FRAMEGEN");   /* (FP1: and the built-in generator's search) */
-        on = (e && *e && *e != '0') || (g && *g && *g != '0');
+        const char *g = getenv("RX_VK_FRAMEGEN");
+        on = (g && *g && *g != '0');
     }
     if (!on) return;
     const uint64_t manager = oot_camera_u64(oot_camera_u64(0x84ca6bc0ULL));

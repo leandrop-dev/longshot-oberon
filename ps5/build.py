@@ -46,7 +46,6 @@ GEN = os.path.join(kit.WORK, "sa", "gen")
 OUT = os.path.join(ROOT, "work", "ps5")
 HOST, POSIX, PS5 = (os.path.join(ROOT, "host", d) for d in ("", "posix", "ps5"))
 VK = os.path.join(ROOT, "gpu", "vk")
-LSFG = os.path.join(ROOT, "third_party", "lsfg")   # (Lossless Scaling FG, heydemoura/PS5_Longshot #21: RX_VK_LSFG=1)
 OPUS = os.path.join(ROOT, "third_party", "opus")
 # PS5_MihawkGen (github.com/mihawk-99/PS5_MihawkGen, GPL-3.0-or-later), checked out beside this repository: its generator
 # (framegen/src) is compiled in and its trained network goes beside the game, as PS5_RetroArch's build has them. Absent:
@@ -295,10 +294,6 @@ def jobs_for(rt64, gen_dir):
     # across files (vk_bank.cpp's slot versions, vk_shader.cpp's constant words: stamped, their source is not touched) can be
     # inlined. With PS5_VK_PGO=<.profdata> the link knows which of those calls are hot. Not set: the build as it was, the same
     # object keys. The link's side (the jobs, the cache, the native TLS kept): main(), below
-    # (2026-11-27, LS1) Lossless Scaling's frame generation (heydemoura/PS5_Longshot e96fe315, #21): gpu/vk/lsfg's three
-    # changed files before third_party/lsfg's, the same names; on with RX_VK_LSFG=1 and the player's own Lossless.dll
-    lsfg_fl = ["-DLONGSHOT_LSFG", "-I" + os.path.join(VK, "lsfg"), "-I" + LSFG]
-    lsfg_digest = tree_digest(LSFG, os.path.join(VK, "lsfg"), ext=(".h", ".cpp"))
     vk_lto_fl = []
     if vk_lto_mode() == "thin":
         vk_lto_fl = ["-flto=thin"]
@@ -310,17 +305,11 @@ def jobs_for(rt64, gen_dir):
         lib = os.path.relpath(s, VK).split(os.sep)[0] in ("eden", "sirit")
         fl = vfl + ([] if lib else vk_pgo_fl + vk_lto_fl) + ([shader_stamp] if os.path.basename(s) == "vk_shader.cpp" else []) + \
             ([stamp] if os.path.basename(s) == "vk_menu.cpp" else []) + \
-            (lsfg_fl if os.path.basename(s) == "vk_framegen.cpp" else []) + \
             (imgui_fl if os.path.basename(s) in ("vk_imgui.cpp", "vk_menu.cpp") else []) + \
             (["-DHOOKSHOT_MIHAWKGEN", "-I" + os.path.join(MIHAWKGEN, "framegen", "include")]
              if HAS_MIHAWKGEN and os.path.basename(s) == "vk_framegen.cpp" else [])
         out.append((s, os.path.join(OUT, "obj", "vk_" + rel + ".o"), fl,
                     lib_digest if lib else vk_digest + (imgui_digest if os.path.basename(s) in ("vk_imgui.cpp", "vk_menu.cpp") else "")))
-    for lsfg_dir in (os.path.join(VK, "lsfg"), LSFG):   # (LS1: Lossless Scaling's chain, outside ThinLTO and the profile)
-        for f in sorted(os.listdir(lsfg_dir)):
-            if f.endswith(".cpp"):
-                out.append((os.path.join(lsfg_dir, f), os.path.join(OUT, "obj", "lsfg_" + f[:-4] + ".o"), vfl + lsfg_fl,
-                            vk_digest + lsfg_digest))
     if HAS_MIHAWKGEN:   # (its Vulkan calls through the back end's loaded pointers: vk_loader.h, as every unit of gpu/vk)
         mfl = vfl + ["-include", in_tree(os.path.join(VK, "vk_loader.h")), "-I" + os.path.join(MIHAWKGEN, "framegen", "include"),
                      "-I" + os.path.join(MIHAWKGEN, "framegen", "src")]
