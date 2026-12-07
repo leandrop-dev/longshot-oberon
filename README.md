@@ -7,8 +7,8 @@
 <h1 align="center">Longshot Oberon</h1>
 
 <p align="center">
-  <b>T2NhcmluYSBvZiBUaW1lIE5TMg== (Switch 2) recompiled, running natively on the base PlayStation 5</b><br>
-  Title <code>PPSA93339</code> · locked 30 fps STABLE up to 60 with built-in framegen · built from your own game file in one command, on Linux, WSL or Windows
+  <b>T2NhcmluYSBvZiBUaW1lIE5TMg== (NS2) recompiled, running natively on the base PlayStation 5</b><br>
+  Title <code>PPSA93339</code> · locked 30 fps STABLE up to 60 with built-in async framegen · built from your own game file in one command, on Linux, WSL or Windows
 </p>
 
 <table align="center">
@@ -37,14 +37,14 @@
 ---
 ## Introduction
 
-Longshot Oberon is a port of [Longshot](#upstream-longshot-for-pc), the static recompilation of *T2NhcmluYSBvZiBUaW1lIE5TMg==* for Nintendo Switch 2, to the **base PS5**. *Oberon* is the codename of the base PS5's system-on-chip,
+Longshot Oberon is a port of [Longshot](#upstream-longshot-for-pc), the static recompilation of *T2NhcmluYSBvZiBUaW1lIE5TMg==* for NS2, to the **base PS5**. *Oberon* is the codename of the base PS5's system-on-chip,
 and this port is tuned for it specifically: its 12 GB of memory for a title, its 6.5 cores' worth of CPU time, and its
 RDNA2-class GPU driven through RADV, Mesa's Vulkan driver, built for the console.
 
 The game's ARM64 code is translated to C ahead of time and compiled for the console's Zen 2 CPU. The game's NVN graphics
 calls are recorded and replayed through Vulkan, and its shaders are translated to SPIR-V. Nothing is emulated at run time.
 
-**The builder.** This repository holds no game files. Its release zip (`longshot-oberon-3.0.1.zip`) carries the source
+**The builder.** This repository holds no game files. Its release zip (`longshot-oberon-3.1.0.zip`) carries the source
 and every tool the build needs, prebuilt for Linux and for Windows: the compiler, Python, the PS5 payload SDK, the graphics
 driver, FFmpeg and the rest. Put your own game file in the unzipped `longshot_oberon` folder and run the builder for your
 system, `bash build.sh` on Linux or WSL, or double-click `build.cmd` on Windows. Both make the same `eboot.bin` from the
@@ -79,9 +79,10 @@ What was taken from Longshot, release by release and PR by PR, is in the [Credit
 ## Status and performance
 
 > [!NOTE]
-> **3.0.0: a locked 30, shown at a steady 60 with frame generation.** The game runs at its own locked 30 and AMD FSR 3.1's
-> frame interpolation makes the frame between each two, on the 3D without its HUD; the HUD is laid over whole.
-> **Castle Town works**, long sessions hold their memory: no low-memory emergencies in any of the 3.0.0 test runs.
+> **3.1.0: async compute frame generation, live in-game settings menu (`Touchpad + Options`), DualSense gyro & mic, and 5.1 surround.**
+> The game runs at a locked 30 and AMD FSR 3.1's frame interpolation runs on the PS5's async compute queue (`RX_VK_FG_ASYNC=1`), saving ~3–4.5 ms/frame on the graphics queue (~13–20 ms GPU time per 33.3 ms frame, 0 late frames).
+> **Castle Town and Ocarina warps hold full-size textures** with 0 low-memory emergencies, pressure-tiered cold storage, and fast on-screen texture restoration.
+> Render scale, sharpness, reactive mask, frame generation (Off / 2x), frame rate lock (30 / Unlocked), DualSense gyro/mic, and more can all be tuned live from the in-game menu.
 
 What changed in 3.0.0 and how, with pictures: [RELEASE_VER3_DOC](RELEASE_VER3_DOC/).
 
@@ -168,15 +169,15 @@ Median 1,631 draws a frame in those runs. Routes differ between runs and version
 
 ### Build the title
 
-1. Download the release zip (`longshot-oberon-3.0.1.zip`) from the [Releases](../../releases) page. On plain Windows,
+1. Download the release zip (`longshot-oberon-3.1.0.zip`) from the [Releases](../../releases) page. On plain Windows,
    skip to [Build on Windows](#build-on-windows-no-wsl).
 2. Unzip it **inside Linux or WSL** (your Linux home folder, not a Windows drive: it builds several times faster there).
    On WSL, open *Ubuntu* and run:
    ```bash
    cd ~
-   cp /mnt/c/Users/<you>/Downloads/longshot-oberon-3.0.1.zip .
+   cp /mnt/c/Users/<you>/Downloads/longshot-oberon-3.1.0.zip .
    sudo apt install -y unzip    # if unzip is missing
-   unzip longshot-oberon-3.0.1.zip
+   unzip longshot-oberon-3.1.0.zip
    cd longshot_oberon
    ```
 3. Build, giving it your game file (a Windows path is under `/mnt/<drive>/`):
@@ -261,17 +262,24 @@ follow your button bindings.
 
 ## Settings
 
-Two text files beside `eboot.bin` hold the settings. Edit them on the console over FTP.
+### In-game menu (`Touchpad + Options`)
 
-- **`longshot_options.ini`**: the in-game menu's options (upscaler, FOV, controls, button prompts…). The shipped one is the
-  setup 3.0.0 was tested with: FSR 3.1 (`dlss=3`), frame generation on (`frame_generation=2`), field of view 100, PS5
-  prompts, the FPS counter off. The resolution and the handheld/docked profile are set by `longshot_env.txt`,
-  which wins over the ini.
-- **`longshot_env.txt`**: the engine switches, `NAME=value` per line, `#` for comments. The shipped one is the `3b`
-  profile below with the quiet log (`HOS_KLOG=0`). Since 3.0 the profiles hold every switch the tested setup sets,
-  including the ones whose value differs from the code's own default, so nothing silently changes when you swap
-  profiles; the lines you can change to taste are marked "yours". A line in the file wins over a built-in value
-  (`NAME=0` turns one off).
+Press **Touchpad + Options** (Touchpad click + Start) on your DualSense at any time to open and close the in-game settings menu. The menu comes from upstream [Longshot](#upstream-longshot-for-pc) (Dear ImGui) and is tailored for the base PS5 in 3.1.0: PC-only and boot/OOM-breaking rows are hidden, and everything you change is saved straight to `longshot_options.ini`.
+
+| Tab | What's available on PS5 |
+|---|---|
+| **Graphics** | **Output resolution** (1080p / 1440p; applies on restart and switches the PS5 HDMI display mode), **Render scale** (`1.00` down to `0.35` in `0.05` steps, default `0.90`, **live**), **Sharpness** (`0–100`, default `30`, **live**), **Reactive mask** (`On`/`Off`, default `On`, **live**), **Frame generation** (`Off` / `2x`, default `2x`, **live**), **Game frame rate cap** (`30 fps locked` / `Unlocked`, default `30 fps`, **live**), **CRT filter** & lines, **HDR** (Expanded / Native + brightness/contrast/tone mapper), **Anisotropic filtering**, **Shadow resolution** |
+| **Audio** | **Volume**, **Speaker layout** (`Auto`, `Stereo`, `5.1`, `Mono`; channel layout changes apply on restart), **Microphone** (`Off` / DualSense mic for the ocarina) |
+| **Gameplay** | **FPS counter** (level, corner, size, details), **Menu size**, **Field of view**, **Text speed**, **Text size**, **Skip title screen**, **Game language**, **Menu language**, **Skip opening** |
+| **Controls** | **Disable camera centering**, **Invert camera X / Y**, **Camera speed**, **Stick dead zone**, **Rumble strength**, **Motion controls** (DualSense gyro on/off, X/Y sensitivity, invert, deadzone), **Button prompts**, **Layout preset & custom bindings** |
+| **Debug** | **Debug tools** (cheats and damage taken, when enabled) |
+
+### Files (`longshot_options.ini` and `longshot_env.txt`)
+
+Two text files beside `eboot.bin` hold the settings. Most everyday options can be edited directly from the in-game menu above; edit the files over FTP only when you want to change engine switches or swap a premade profile.
+
+- **`longshot_options.ini`**: the in-game menu's saved options. The shipped 3.1.0 defaults are: **1920×1080** output (`output_res=1920x1080`), **0.90** render scale (`render_scale=90`, 1746×982 upscaled to 1080p by FSR 3.1), **Sharpness 30** (`sharpness=30`), **Reactive mask On** (`reactive_mask=1`), **AMD FSR 3.1** (`dlss=3`), **2x Frame generation** (`frame_generation=2`), **30 fps locked** (`frame_rate_cap=-1`) with pacing always on, **FOV 100**, **DualSense gyro and mic on**, **PS5 button prompts** (`button_prompts=4`), FPS counter off.
+- **`longshot_env.txt`**: the engine switches, `NAME=value` per line, `#` for comments. Since 3.1.0, `longshot_env.txt` no longer hardcodes output resolution, display mode, render scale, sharpness, reactive mask, frame generation, or the 30 fps lock so you can change all of them from the in-game menu (or `longshot_options.ini`) in real time. The shipped one enables async compute frame generation (`RX_VK_FG_ASYNC=1`) and the quiet log (`HOS_KLOG=0`). A line in the file still wins over a built-in value (`NAME=0` turns one off).
 
 ### Premade profiles
 
@@ -309,24 +317,22 @@ and frame generation.
   by the CPU's work per draw, not by resolution, so 60 holds in light places (interiors, dungeons) while Hyrule Field,
   Castle Town and Kakariko run about 35-48 and judder between 30 and 60 on a 60 Hz TV.
 - **On a 1080p TV**, the 1080p profiles are the better choice: the TV would scale a 1440p signal back down.
-- **Frame generation** in these profiles is AMD FSR 3.1's frame interpolation (`RX_VK_FRAMEGEN=1`, `RX_VK_FSR_FG=1`), from a
-  locked 30 to 60 shown. It works on the 3D without its HUD and lays the HUD over whole (`RX_VK_FG_HUD=1`), so text and
-  icons stay sharp; speech bubbles and pickups slide with their own motion. MihawkGen is off (`RX_VK_MIHAWKGEN=0`).
+- **Frame generation** in 3.1.0 is AMD FSR 3.1's frame interpolation on the PS5's async compute queue (`RX_VK_FSR_FG=1`,
+  `RX_VK_FG_ASYNC=1`), toggled live between Off and 2x from the in-game menu. It works on the 3D without its HUD and lays
+  the HUD over whole (`RX_VK_FG_HUD=1`), so text, icons and the minimap stay sharp; speech bubbles and pickups slide with
+  their own motion.
 - **The raw 30 profiles** keep the menus at 30 (`HOS_MENU_60=0`) and add a light motion blur (`RX_VK_MBLUR=15`). The blur is
   in every profile, but it turns itself off while frame generation makes frames.
 
-**Lines you may change** (each profile has them at the top, with a comment):
+**Lines you may change in `longshot_env.txt`** (resolution, render scale, sharpness, reactive mask, frame generation and the 30 fps lock are now changed live in the [in-game menu](#in-game-menu-touchpad--options); setting one of the env lines below overrides the menu):
 
 | Line | Meaning |
 |---|---|
 | `HOS_KLOG=0` | Quiet log, worth 1–2%. Set it to 1 when you want a log to send with a problem (read via the kernel logger) |
-| `HOS_PERF_30=1` | Locked, evenly paced 30: each frame shown for exactly two refreshes. `0`: unlocked |
-| `RX_VK_UP_SHARPEN=15` | Sharpening of the 3D before the HUD, 0–100 |
-| `RX_VK_FRAMEGEN=1` | Frame generation to 60 on (`0`: off). Needs `HOS_PERF_30=1` |
-| `HOS_MENU_60=1` | The pause menu, the map and the quick menus at the game's own 60 (`0`: at 30 like the rest) |
+| `RX_VK_FG_ASYNC=1` | Run FSR 3.1 frame interpolation on the PS5 async compute queue (`0`: back on the graphics queue) |
+| `HOS_MENU_60=1` | The pause menu, map, quick menus and Load/Save/Autosave pickers at the game's own 60 (`0`: at 30 like the rest) |
 | `RX_VK_MBLUR=15` | Motion blur on the 3D, 0–100 (`0`: off). Only on the raw 30: it turns itself off with frame generation |
 | `HOS_HANDHELD_LOD=1`, `HOS_HANDHELD_FOLIAGE=1`, `HOS_HANDHELD_FOG=1` | The game's handheld LOD start distance, foliage and volume fog resolution, used docked too for GPU and memory room (`0`: the docked ones) |
-| `HOS_RES_SCALE` | The 3D's size as a share of the output (`1`: the output's size; `0.75`: FSR 3.1 upscales from 75%) |
 | `#HOS_SPRINT=0`, `#HOS_SPRINT_TOGGLE=0` | Remove the `#` to turn Sprint off, or to sprint only while L3 is held |
 | `RX_VK_LIGHT_CAP=0` | Keep it at 0: any other value makes water reflections flash in long sessions (see [Known issues](#status-and-performance)) |
 
@@ -346,11 +352,24 @@ Built for this port, for the base PS5. Each has a switch to turn it off. They ar
   few frames. If memory still runs out, the parachute is handed back at once. Under 192 MB for 2 seconds after that, or
   under 64 MB at any point, the title saves its caches and closes itself. This is the reason a memory problem ends the
   game and never takes the whole console down. (`HOS_PS5_MEM_GUARD`, `_PARACHUTE_MB`, `_MEM_LOW_MB`, `_MEM_FLOOR_MB`)
-- **Swap file, the cold store** (`HOS_PS5_SWAP`). Game memory not touched for 60 seconds (90 before 2.0) is written to
-  `cache/longshot_swap.bin` and its memory given back, while free memory is under 2.5 GB. To find cold memory it watches
-  units by making them inaccessible and catching the first touch, which brings a unit back in about 0.5 ms. In handheld
-  sessions it gave back 312–952 MB. In one market session it kept the console above the 512 MB emergency line it would
-  otherwise have crossed. It releases its lock while it writes, so the game never waits on it (`HOS_PS5_SWAP_YIELD`).
+- **Swap file, the cold store** (`HOS_PS5_SWAP`, Longshot Oberon in-house). Game memory untouched for 180 s while
+  comfortable (`>= 1,024 MiB` free) is written to `cache/longshot_swap.bin` and its memory given back while free memory
+  is under 1,536 MiB. In 3.1.0, **pressure-tiered cold storage** (`SWAP_PRESS_TIER`) steps the age down to 90 s under
+  1,024 MiB and 60 s under the 768 MiB texture reserve (pausing for 3 s on any read-back outside emergency) so cold pages
+  from earlier areas reclaim promptly during Castle Town and Ocarina transitions without thrashing active areas. It
+  releases its lock while writing (`HOS_PS5_SWAP_YIELD`).
+- **Dynamic decommitted-unit trimming under pressure** (3.1.0, `KEPT_PRESSURE`, Longshot Oberon in-house). Keeps up to
+  256 MiB of decommitted guest units while free memory is comfortable (`>= 1,024 MiB`), and trims down to 64 MiB under
+  1,024 MiB (32 MiB under 512 MiB or emergency) in 4 → 2 → 1 MiB aligned passes so idle guest units don't starve RADV.
+- **Pre-zeroed direct memory & atomic scratch mapping** (3.1.0, `PS5_ZERO_BEFORE_MAP` / `SWAP_RO_RECLAIM_NOTE`, Longshot
+  Oberon in-house). Newly committed and decommitted guest units are zeroed in a private VA outside RADV's address windows
+  before mapping, using atomic `MAP_FIXED` replacement so no unmapped hole or multi-thread zeroing race can fault.
+- **VRAM compaction wake after purges & fast on-screen texture restoration** (3.1.0, `PS5_COMPACT_PRESS` /
+  `PS5_RESTORE_VISIBLE`, Longshot Oberon in-house). Compaction tracks actual PS5 direct-memory room (`< 1,024 MiB`) and
+  wakes right after area or large budget purges instead of sitting on half-empty 16 MB blocks. When memory recovers above
+  `restore_room`, pressed textures currently on screen (largest first, byte-paced like `TP6` and registered in
+  `tp_remaking`) restore in seconds instead of minutes, and crushed `32×32` aux (normal/roughness) maps upgrade once to
+  `512×512` immediately instead of staying stuck below 1,024 MiB.
 - **Zero reclaim.** Every 20 seconds, game memory that held only zeros on two looks goes back to the pool. Memory
   handed to the GPU or to file reads is never touched. In early runs it gave back about 400 MB. (`HOS_PS5_ZERO_RECLAIM`)
 - **Cold-memory meter.** It measured how much game memory stays untouched for 1, 5 and 10 minutes, which is what showed
@@ -404,6 +423,21 @@ Built for this port, for the base PS5. Each has a switch to turn it off. They ar
   be a frame old and lit surfaces (water, glass under Navi's light) flashed in long sessions.
 - **Reflection cubes redrawn in rounds** (2.0, `RX_VK_CUBEMAP_ROUNDS`): the two alternating cubes no longer go stale out
   of step, which made daytime water flash.
+- **Async compute frame generation** (3.1.0, `RX_VK_FG_ASYNC=1`, `AC1`, Longshot Oberon in-house). Runs AMD FSR 3.1
+  frame interpolation on the PS5's dedicated async compute queue (queue family 1) alongside graphics (queue family 0),
+  taking ~3–4.5 ms/frame off the graphics queue with zero late frames.
+- **FSR 3.1 reactive mask for water & effects** (3.1.0, `RX_VK_REACTIVE` / live menu toggle, Longshot Oberon in-house).
+  Generates a reactive mask for water bodies, ripples, rain, smoke, fire and sparks so FSR 3.1 keeps them crisp without
+  sizzling distant terrain.
+- **PS5-safe in-game settings menu & live controls** (3.1.0, Longshot Oberon in-house on top of upstream Longshot's menu).
+  Opened via `Touchpad + Options`, hides PC-only and OOM/softlock-prone options, and adds live PS5 controls for Render
+  scale (`1.00–0.35` in `0.05` steps), Sharpness, Reactive mask, Frame generation (`Off` / `2x`), and Game frame rate cap
+  (`30 fps` / `Unlocked`), plus restart-time Output resolution that switches the PS5 HDMI display mode automatically.
+- **60 fps Load / Save / Autosave pickers & start-menu occlusion guard** (3.1.0, `MC1/G8` + `OCM1`, Longshot Oberon
+  in-house). Runs the save/load/autosave pickers at native 60 fps under `HOS_MENU_60=1` and keeps occlusion queries armed
+  across start-menu exits so world geometry never briefly unloads.
+- **Refreshed console PGO profile** (3.1.0, `ps5/profiles/vk.profdata`, Longshot Oberon in-house). Re-recorded on a base
+  PS5 for 3.1.0; updated profile-generation steps are in [PGO_AND_THINLTO.md](PGO_AND_THINLTO.md).
 
 ### CPU: the replay and the game's threads
 
@@ -427,12 +461,23 @@ Built for this port, for the base PS5. Each has a switch to turn it off. They ar
 - **Quiet log** (`HOS_KLOG=0`): only errors and crash lines go out.
 - **Game-file dump for data research** (`HOS_FS_DUMP`). It made the shadow and saturation mods possible.
 
-### Picture and sound
+### Picture, sound and DualSense
 
 - **The sky fix.** New half-screen depth images start at "far" (1.0) instead of 0.0, so the Hyrule Field clouds no longer
   drop out for single frames and  they no longer flash.
 - **Depth-comparison dummy.** Empty shadow-map slots read as lit, not black: correct shading where the game binds none.
-- **5.1 mixed down to stereo** for the console's output.
+- **Native 5.1 surround sound** (3.1.0, by [@mtp-24](https://github.com/mtp-24)). Opens the PS5's 8-channel `sceAudioOut`
+  port when 5.1 is selected (`Speaker layout` in the in-game menu or `HOS_AUDIO_CHANNELS=6`), with automatic downmix to
+  stereo if the console refuses the 8-channel port or Stereo is chosen.
+- **DualSense gyro for motion controls** (3.1.0, ported from [@morpheus302](https://github.com/morpheus302)'s
+  [PS5_Grapnel](https://github.com/morpheus302/PS5_Grapnel/blob/v0.2.1/host/posix/hos_sdl_ps5.c)). Slingshot and bow
+  motion aiming via `hos_sdl_pad_has_sensor`, `hos_sdl_pad_sensor_enable` and `hos_sdl_pad_sensor` on
+  `scePadSetMotionSensorState` (`HOS_PS5_MOTION=0` turns it off).
+- **DualSense microphone for the ocarina** (3.1.0, ported from [@morpheus302](https://github.com/morpheus302)'s
+  [PS5_Grapnel](https://github.com/morpheus302/PS5_Grapnel/blob/v0.2.1/host/posix/ps5_mic.h), using
+  [@mihawk-99](https://github.com/mihawk-99)'s `PS5_RetroArch` method). `hos_sdl_mic_*` on `sceAudioIn` (player 1's port,
+  background capture thread, mute and silence states honoured, toggled from Audio → Microphone). Your voice never leaves
+  the console.
 - **Black props fixed.** The shader translator's guest page table now starts at the PS5 heap's address (16 GB), so the
   black boxes and props and the missing grass are gone.
 
@@ -497,7 +542,7 @@ The [release zip](#build-the-title) is this repository plus `deps/`. To build fr
 git clone https://github.com/rimidalv333/longshot-oberon.git
 cd longshot-oberon
 # take deps/ from the release zip of the same version (it holds the Linux and the Windows tools):
-unzip -q ../longshot-oberon-3.0.1.zip 'longshot_oberon/deps/*' -d /tmp/lo && mv /tmp/lo/longshot_oberon/deps .
+unzip -q ../longshot-oberon-3.1.0.zip 'longshot_oberon/deps/*' -d /tmp/lo && mv /tmp/lo/longshot_oberon/deps .
 bash build.sh /path/to/oot.nup    # or, on Windows, build.cmd
 ```
 
@@ -557,6 +602,8 @@ Then copy `longshot_shaders.bin`, `prompts/` and the contents of `title/` into `
 | [Hookshot](https://git.notrexed.dev/Hookshot/Hookshot) | NotRexed and contributors | Longshot's own upstream; the a64-kit lifter and runtime (TOTKPort). The OptimizeChangeBank heap retry (`55d68e8cd6`, `65c1998222`) |
 | [PS5_Hookshot](https://github.com/mihawk-99/PS5_Hookshot) | Mihawk-99 | The starting point: the first PS5 Hookshot release (`ps5-v0.1.0-beta.2`) and its PS5 build and link |
 | [PS5_Longshot](https://github.com/heydemoura/PS5_Longshot) | heydemoura and contributors; mutex index idea by iaminto (ProsperoHookshot) | Mutex index lookup (PR #75, `HOS_MUTEX_IX` in `host/nn_os_sync.c`, after iaminto's ProsperoHookshot `3ed454af`) |
+| [PS5_Grapnel](https://github.com/morpheus302/PS5_Grapnel/tree/v0.2.1) | [@morpheus302](https://github.com/morpheus302); mic `sceAudioIn` method by [@mihawk-99](https://github.com/mihawk-99) (`PS5_RetroArch`) | DualSense gyro motion controls (`hos_sdl_pad_has_sensor`, `hos_sdl_pad_sensor_enable`, `hos_sdl_pad_sensor` via `scePadSetMotionSensorState`, `host/posix/hos_sdl_ps5.c`) and DualSense microphone (`hos_sdl_mic_*` via `sceAudioIn`, `host/posix/ps5_mic.h`) |
+| 5.1 surround audio (PS5) | [@mtp-24](https://github.com/mtp-24) | Native 5.1 surround sound on PS5 (`sceAudioOut` 8-channel port with stereo fold-down fallback) |
 | [PS5_Vulkan](https://github.com/mihawk-99/PS5_Vulkan) | Mihawk-99, BlackBearReloaded | The Vulkan bring-up on the PS5: the RADV link recipe, the clang wrapper, the title converter, `libc.prx` |
 | [PS5_Mesa](https://github.com/mihawk-99/PS5_Mesa) | Mihawk-99, on Mesa | RADV, Mesa's Vulkan driver, built for the console (`0f86253`) |
 | [PS5_MihawkGen](https://github.com/mihawk-99/PS5_MihawkGen) | Mihawk-99 | Frame generation, compiled in with its trained network |

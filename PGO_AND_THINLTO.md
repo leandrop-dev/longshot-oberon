@@ -22,13 +22,9 @@ with **profile-guided optimisation** (PGO) from a profile recorded **on the cons
 
 1. Build a counting title:
    ```bash
-   export PATH=$PWD/deps/llvm/bin:$PWD/deps/python/bin:$PATH PS5_CLANG=$PWD/deps/llvm/bin/clang \
-          LLVM_CONFIG=$PWD/deps/llvm/bin/llvm-config PS5_PAYLOAD_SDK=$PWD/deps/ps5-payload-sdk \
-          PS5_VULKAN=$PWD/deps/PS5_Vulkan PS5_MIHAWKGEN=$PWD/deps/PS5_MihawkGen PS5_DEPS=$PWD/deps
-   ulimit -s unlimited
-   PS5_VK_PGO=gen python3 -I ps5/build.py --jobs 2
+   PS5_VK_PGO=gen bash build.sh
    ```
-   (Run `build.sh` once first, so the lifted game is in `work/`.) This title runs slower: it counts every branch.
+   (Run `bash build.sh` once first, so the lifted game is in `work/`.) To profile the game's hot chunks in the same recording as the renderer, run `PS5_PGO=gen PS5_VK_PGO=gen bash build.sh`. This title runs slower: it counts every branch.
 2. Copy it to the console and tell it where to write the profile. `longshot_env.txt` doesn't accept paths, so use a
    `longshot_test_env.txt` in the title folder: copy your full `longshot_env.txt` into it (it replaces the normal
    file entirely) and add `HOS_PGO=/app0/vk.profraw`.
