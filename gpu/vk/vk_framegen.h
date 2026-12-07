@@ -22,6 +22,9 @@ FgMaker framegen_maker();
 VkImage framegen_made_image(uint32_t* w, uint32_t* h);
 /// After that recording's submit (value): the display thread shows its frames
 void framegen_queue(uint64_t value);
+/// (AC1) The last framegen_record's tail went to the compute queue at value on frame generation's own timeline (vk_replay.cpp); the
+/// next framegen_queue hands it to the display thread with its set
+void framegen_async_tail(uint64_t fg_value);
 /// The window's present of an image (GENERAL, w x h; crop as above or null), vk_replay.cpp: the display thread's
 void present_image(VkImage src, uint32_t w, uint32_t h, const int crop[4], VkImageView view = VK_NULL_HANDLE);
 /// (longshot) Present ahead (vk_framegen.cpp display_main, #1702): while present_defer_into is set on a thread, present_image

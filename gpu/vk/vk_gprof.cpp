@@ -76,6 +76,7 @@ static int level() {
     }();
     return v;
 }
+int gprof_level() { return gprof_on() ? level() : 0; }
 
 void gprof_begin_recording(int slot, VkCommandBuffer cmd, VkCommandBuffer upload) {
     if (!gprof_on() || slot < 0 || slot >= kSlots) return;

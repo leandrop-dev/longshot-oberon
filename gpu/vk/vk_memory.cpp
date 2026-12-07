@@ -6956,6 +6956,7 @@ void memory_end_submission(VkCommandBuffer cmd, uint64_t part) {
                 const struct { uint64_t table; uint32_t count, pad; uint64_t observations; }
                     pc{t->address, (uint32_t)chunks.size(), (uint32_t)mem_rec_value, observations};
                 vkCmdPushConstants(cmd, wbd_pipe.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, &pc);
+                descriptors_disturbed();   // (Longshot #2949 port: the draw path's push-constant cache forgets its last push)
                 const uint32_t n = (uint32_t)chunks.size();
                 // (its own marker: without one a fault in it read as the last pool's copy, "write-back of pool", in the
                 // device-lost logs of an RTX 5060 and a GTX 1660 Ti, issues 899 and 1008)

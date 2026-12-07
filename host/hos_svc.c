@@ -44,7 +44,7 @@ static uint64_t get_info(uint32_t id0, uint64_t id1, int *ok) {
     case 21: return hos_total_memory;                      /* TotalNonSystemMemorySize */
     case 22: return hos_used_memory(hos_program_size);     /* UsedNonSystemMemorySize */
     case 23: return 1;                                     /* IsApplication */
-    /* the Switch 2 SDK's (ids from Eglantine's svc_types.h / svc_info.cpp) */
+    /* the NS2 SDK's (ids from Eglantine's svc_types.h / svc_info.cpp) */
     case 24: return 256;                                   /* FreeThreadCount */
     case 28: return 0;                                     /* AliasRegionExtraSize */
     case 29: return HOS_NX2_REGION_BASE;                   /* the VAMM region nnosInitialize asks for */

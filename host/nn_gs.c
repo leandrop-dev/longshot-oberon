@@ -1,4 +1,4 @@
-/* nn::gs::sdk: the Switch 2 graphics system the game boots before NVN (native memory, native windows and their
+/* nn::gs::sdk: the NS2 graphics system the game boots before NVN (native memory, native windows and their
    buffers, presentation). On hardware it talks to the graphics server (nn::gsv over nn::am's graphics supervisor
    handle); natively it is the boundary the NVN2 layer will take over. For now: booted as a no-op, so the rest of
    the game's start can run headless. */

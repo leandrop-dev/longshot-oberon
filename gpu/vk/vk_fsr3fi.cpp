@@ -321,6 +321,15 @@ struct State {
     bool in_general = false;             ///< the UNDEFINED -> GENERAL barriers have been recorded
     bool zero_copy_prev = false;         ///< (FSR3_PERF3) caller supplies prev_color: fi_previous_source not allocated/copied
     bool zero_copy_out = false;          ///< (FSR3_PERF3) caller supplies out_view: made[0] not allocated/copied
+    // (2026-12-07, FG_HOLD_LOG) 8-slot non-stalling readback ring for of_scd_output (allocated only when RX_VK_FG_HOLD_LOG=1)
+    VkBuffer scd_rb = VK_NULL_HANDLE;
+    VmaAllocation scd_rb_mem = nullptr;
+    void* scd_rb_map = nullptr;
+    uint64_t scd_rn = 0;
+    uint64_t scd_seq[8]{};
+    bool scd_was_reset[8]{};
+    uint64_t scd_forced = 0;
+    uint32_t scd_logged = 0;
 };
 
 State g;
@@ -402,6 +411,7 @@ bool make_image(Image& t, VkFormat format, uint32_t width, uint32_t height, uint
     ci.usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
                VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
     ci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    fg_async_share(ci);   // (AC1: frame generation on the compute queue: made there, or on the graphics queue)
     if (!create_image(ci, t.image, t.memory, false)) {
         logf("vk: fsr3fi: a %ux%u image (format %d) was not made", t.width, t.height, (int)format);
         return false;
@@ -913,7 +923,17 @@ bool generate(VkCommandBuffer cmd, const Inputs& in) {
     // luma pixels into the UV motion the vector field packs.
     k.optical_flow_scale[0] = 1.0f / (float)uw, k.optical_flow_scale[1] = 1.0f / (float)uh;
     k.optical_flow_block_size = (int32_t)kOfBlockSize;
-    k.dispatch_flags = 0;            // (no debug view, no debug bar)
+    // (2026-12-07, G9/G10, RX_VK_FSR3_NEAR_TUNE=1) Bit 16 of dispatchFlags enables tuned FI_NEAR_GUARD / FI_OF_GUARD
+    // thresholds in the vendored FI shaders so opaque close-up Link stays crisp while faded crawlspace Link stays clean.
+    static const bool near_tune = !getenv("RX_VK_FSR3_NEAR_TUNE") || atoi(getenv("RX_VK_FSR3_NEAR_TUNE")) != 0;
+    if (near_tune) {
+        static bool told_nt = false;
+        if (!told_nt) {
+            told_nt = true;
+            logf("vk: fsr3fi: tuned near-camera & optical-flow guard thresholds active (G9/G10, RX_VK_FSR3_NEAR_TUNE=1)");
+        }
+    }
+    k.dispatch_flags = (near_tune && !in.faded_near_actor) ? (1 << 16) : 0;   // (bit 16: RX_VK_FSR3_NEAR_TUNE unless faded Link)
     k.max_render_size[0] = rw, k.max_render_size[1] = rh;
     k.optical_flow_half_res_mode = 0;
     k.num_instances = 1;
@@ -998,9 +1018,11 @@ bool generate(VkCommandBuffer cmd, const Inputs& in) {
     // ---- the clears the SDK's dispatch records ----
 
     {   // (what the game's draws and the present path wrote has to be visible to the first pass)
+        // (AC1: on the compute queue no attachment access exists, and its writes were waited for on the recordings' timeline)
         memory_barrier(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-                       VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
-                           VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
+                       (fg_async_recording() ? VkAccessFlags2(0)
+                                             : VkAccessFlags2(VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
+                                                              VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT)) |
                            VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT,
                        VK_PIPELINE_STAGE_2_TRANSFER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
                        VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT |
@@ -1110,16 +1132,61 @@ bool generate(VkCommandBuffer cmd, const Inputs& in) {
         record_pass(cmd, P_OF_LUMINANCE_PYRAMID, res, 9, luma_groups[0], luma_groups[1], 1, !(overlap && !reset));
         if (overlap && !reset) dispatch_fi_reconstruct_prev_depth();
     }
-    {   // Scene change detection: a 3x3 grid of strata, each with its own 256-bin histogram, then
-        // one dispatch that compares this frame's histograms with the last frame's.
-        const uint32_t strata_width = (uint32_t)uw / 4 / 3;
-        const Resource res[]{tex(g.of_luma[p]), tex(g.of_scd_histogram), cb_of(0)};
-        record_pass(cmd, P_OF_SCD_HISTOGRAM, res, 3, groups(strata_width, 32), 16, 3 * 3);
-    }
-    {
-        const Resource res[]{tex(g.of_scd_histogram), tex(g.of_scd_previous_histogram),
-                             tex(g.of_scd_temp), tex(g.of_scd_output), cb_of(0)};
-        record_pass(cmd, P_OF_SCD_DIVERGENCE, res, 5, 3 * 3, 3);
+    // (2026-12-07, G12/G9/G10/G3, RX_VK_FSR3_SCD_TRUST_CAM=1) AMD's internal optical-flow 3x3 luma-histogram SCD
+    // forces 4 consecutive 30 fps repeat frames whenever histogram divergence > 0.45 (hookshot pulls, close-up Link,
+    // crawlspace brightness transitions, Sun's Song sky sweeps). When trusting CAM_CUT1/CAM_CUT2 camera-matrix cuts,
+    // skip SCD completely and keep of_scd_output zeroed (also saves 2 compute dispatches + 2 barriers/frame).
+    static const bool scd_trust_cam = !getenv("RX_VK_FSR3_SCD_TRUST_CAM") || atoi(getenv("RX_VK_FSR3_SCD_TRUST_CAM")) != 0;
+    if (scd_trust_cam) {
+        static bool told_scd = false;
+        if (!told_scd) {
+            told_scd = true;
+            logf("vk: fsr3fi: bypassing internal optical-flow SCD in favor of camera-matrix cuts (RX_VK_FSR3_SCD_TRUST_CAM=1)");
+        }
+    } else {
+        {   // Scene change detection: a 3x3 grid of strata, each with its own 256-bin histogram, then
+            // one dispatch that compares this frame's histograms with the last frame's.
+            const uint32_t strata_width = (uint32_t)uw / 4 / 3;
+            const Resource res[]{tex(g.of_luma[p]), tex(g.of_scd_histogram), cb_of(0)};
+            record_pass(cmd, P_OF_SCD_HISTOGRAM, res, 3, groups(strata_width, 32), 16, 3 * 3);
+        }
+        {
+            const Resource res[]{tex(g.of_scd_histogram), tex(g.of_scd_previous_histogram),
+                                 tex(g.of_scd_temp), tex(g.of_scd_output), cb_of(0)};
+            record_pass(cmd, P_OF_SCD_DIVERGENCE, res, 5, 3 * 3, 3);
+        }
+        // (2026-12-07, FG_HOLD_LOG) Non-stalling 4-frame-lagged readback of of_scd_output to expose silent GPU 30 fps repeats.
+        static const bool hold_log = getenv("RX_VK_FG_HOLD_LOG") && atoi(getenv("RX_VK_FG_HOLD_LOG")) != 0;
+        if (hold_log) {
+            if (!g.scd_rb)
+                create_buffer_cached(8 * 256, VK_BUFFER_USAGE_TRANSFER_DST_BIT, g.scd_rb, g.scd_rb_mem, &g.scd_rb_map, false);
+            if (g.scd_rb && g.scd_rb_map) {
+                memory_barrier(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT,
+                               VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
+                const uint64_t slot = g.scd_rn % 8;
+                VkBufferImageCopy c{};
+                c.bufferOffset = slot * 256;
+                c.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                c.imageExtent = {3, 1, 1};
+                vkCmdCopyImageToBuffer(cmd, g.of_scd_output.image, VK_IMAGE_LAYOUT_GENERAL, g.scd_rb, 1, &c);
+                g.scd_seq[slot] = in.sequence;
+                g.scd_was_reset[slot] = reset;
+                g.scd_rn++;
+                if (g.scd_rn >= 4) {
+                    invalidate_mapped(g.scd_rb_mem, 8 * 256);
+                    const uint64_t rslot = (g.scd_rn - 4) % 8;
+                    const uint32_t* v = (const uint32_t*)((const uint8_t*)g.scd_rb_map + rslot * 256);
+                    if (!g.scd_was_reset[rslot] && (v[1] & 0xfu) != 0u) {
+                        g.scd_forced++;
+                        if (g.scd_logged < 48) {
+                            g.scd_logged++;
+                            logf("vk: fg hold-log: GPU OF_SCD forced 30fps repeat on seq %llu (scd_bits=%#x, scd0=%u, scd2=%u)",
+                                 (unsigned long long)g.scd_seq[rslot], v[1], v[0], v[2]);
+                        }
+                    }
+                }
+            }
+        }
     }
     // The search walks the pyramid from the coarsest level down, and the two flow images swap roles
     // at every level as well as at every frame: the search writes A, the filter reads A and writes B,
@@ -1241,5 +1308,7 @@ VkImage made_image() { return g.ready ? g.made[0].image : VK_NULL_HANDLE; }
 bool ready() { return g.ready != 0 && (g.made[0].image != VK_NULL_HANDLE || g.zero_copy_out); }
 
 void reset() { g.first_frame = true; }
+
+uint64_t scd_forced_repeats() { return g.scd_forced; }
 
 } // namespace mkwvk::fsr3fi

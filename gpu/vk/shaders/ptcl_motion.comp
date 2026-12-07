@@ -1,0 +1,85 @@
+#version 450
+// (2026-12-07, G1/G11, RX_VK_DLSS_PARTICLES=1) Per-particle 60 fps motion & depth pass for nn::vfx (c13+c14)
+// scene particles (Poe souls, Navi halo, flames, falling leaves). Tile-culled in shared memory so 98%+ of 8x8
+// tiles exit immediately with zero image reads; covered pixels take the nearest unoccluded particle's exact
+// screen-space motion vector and reversed/raw depth while excluding soft outer dark fringes.
+layout(local_size_x = 8, local_size_y = 8) in;
+
+struct PtclItem {
+    vec4 center_invrad;   // xy: center in render px, zw: 1/rx_px, 1/ry_px
+    vec4 bbox;            // xy: min px, zw: max px
+    vec4 mv_z_flags;      // xy: motion in render px (towards prev), z: raw depth [0,1], w: flags (bit 0 = additive)
+};
+
+layout(std430, binding = 0) readonly buffer Ptcls { PtclItem p[]; } ptcls;
+layout(binding = 1) uniform sampler2D pre_ptcl_color;
+layout(binding = 2, r32f) uniform image2D io_depth;
+layout(binding = 3, rg16f) uniform writeonly image2D out_motion;
+layout(binding = 4) uniform sampler2D post_ptcl_color;
+
+layout(push_constant) uniform P {
+    ivec2 size;
+    uint count;
+    int flip;
+} pc;
+
+shared uint s_hits[32];
+shared uint s_cnt;
+
+void main() {
+    const uint tid = gl_LocalInvocationIndex;
+    if (tid == 0u) s_cnt = 0u;
+    barrier();
+
+    const vec2 wg_lo = vec2(gl_WorkGroupID.xy * uvec2(8u));
+    const vec2 wg_hi = wg_lo + vec2(8.0);
+    for (uint i = tid; i < pc.count; i += 64u) {
+        const vec4 bb = ptcls.p[i].bbox;
+        if (bb.z >= wg_lo.x && bb.x < wg_hi.x && bb.w >= wg_lo.y && bb.y < wg_hi.y) {
+            const uint k = atomicAdd(s_cnt, 1u);
+            if (k < 32u) s_hits[k] = i;
+        }
+    }
+    barrier();
+
+    const uint hits = min(s_cnt, 32u);
+    if (hits == 0u) return;
+
+    const ivec2 g = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(g, pc.size))) return;
+
+    // Pixel-exact particle silhouette gate: compare raw scene color before the first nn::vfx particle draw
+    // against raw scene color after particles. Link, sword, shield, grass, dirt, and sky have delta == 0.0
+    // and exit immediately -> zero smear blob / halo artifacts over Link or the background.
+    const vec3 pre  = texelFetch(pre_ptcl_color, g, 0).rgb;
+    const vec3 post = texelFetch(post_ptcl_color, g, 0).rgb;
+    const vec3 diff = abs(post - pre);
+    const float delta = max(diff.r, max(diff.g, diff.b));
+    const float pre_m = max(pre.r, max(pre.g, pre.b));
+    if (delta < 0.07 || delta < 0.14 * max(pre_m, 0.20)) return;
+
+    const float stored_d = imageLoad(io_depth, g).r;
+    const float scene_z = pc.flip != 0 ? (1.0 - stored_d) : stored_d;
+    const vec2 px = vec2(g) + vec2(0.5);
+
+    bool found = false;
+    float best_z = 2.0;
+    vec2 best_mv = vec2(0.0);
+
+    for (uint k = 0u; k < hits; k++) {
+        const PtclItem it = ptcls.p[s_hits[k]];
+        const vec2 d = (px - it.center_invrad.xy) * it.center_invrad.zw;
+        const float r2 = dot(d, d);
+        if (r2 > 1.0) continue;
+        const float pz = it.mv_z_flags.z;
+        if (pz > scene_z + 0.0005 || pz >= best_z) continue;
+        found = true;
+        best_z = pz;
+        best_mv = it.mv_z_flags.xy;
+    }
+
+    if (found) {
+        imageStore(out_motion, g, vec4(best_mv, 0.0, 0.0));
+        imageStore(io_depth, g, vec4(pc.flip != 0 ? (1.0 - best_z) : best_z, 0.0, 0.0, 0.0));
+    }
+}

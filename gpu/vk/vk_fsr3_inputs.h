@@ -36,6 +36,9 @@ struct Frame {
     float jitter[2]{};                      ///< this frame's, in render pixels as FSR takes it (x right, y down)
     fsr3_math::Camera camera;
     bool reset = false;                     ///< no history: the first frame, a new size, or a gap of more than two frames
+    bool faded_near_actor = false;          ///< (2026-12-07, G10, RX_VK_DLSS_FADED_LINK=1) blended skinned actor < 1.8 m from camera
+    uint8_t reset_reason = 0;               ///< (FG_HOLD_LOG) 0=none 1=gap 2=resize 3=reproj 4=cut_fov 5=cut_rot 6=cut_pos 7=cut_sing 8=temporal
+    float cut_val = 0.0f;                   ///< (FG_HOLD_LOG) metric value for reset_reason 4..6
     float frame_ms = 16.667f;               ///< since the frame before's
     uint64_t frame = 0;                     ///< texture_frame_no() when prepared
 };
@@ -67,6 +70,12 @@ bool prepare(VkCommandBuffer cmd, Texture* in, VkImageView in_view, Frame& out);
 /// The frame prepare made last, for frame interpolation at the present, once: false when none was made since the last take
 /// (or it is older than the frame before), so a present never interpolates with another frame's depth and motion
 bool take(Frame& out);
+/// (2026-12-07, FG_HOLD_LOG) Short reason why the last take() returned false (or "none").
+const char* last_no_input_reason();
+/// (2026-12-07, G3, RX_VK_FSR3_CUTSCENE_INPUTS=1) Fallback: when a 3D scene/cutscene drew a valid camera+depth this frame
+/// without running the gameplay upscale network, prepare depth+camera motion on the graphics queue before async tail.
+bool has_frame_now();
+bool prepare_from_cam(VkCommandBuffer cmd);
 
 /// (GM2, upstream #1102's take_motion) The temporal chain's motion for this frame (the camera's with the skinned draws' own
 /// drawn over it: vk_temporal.cpp actor_motion), copied over the camera's alone that prepare made at this dispatch, so take
@@ -77,11 +86,15 @@ bool take_motion(VkCommandBuffer cmd, VkImage motion, uint32_t width, uint32_t h
 /// depth + camera/actor motion at rw x rh) and fsr3_inputs should borrow those images directly instead of allocating its own
 /// 27.5 MB trio, running a duplicate fsr3_prep.comp, and copying motion via take_motion. RX_VK_FSR3_SHARE_INPUTS=0 reverts.
 bool share_with_temporal();
+/// (2026-12-07, AC1+INP1, RX_VK_FSR3_ASYNC_COPY=1) True when fsr3_inputs's depth/motion images are double-buffered and
+/// safe for async compute (either not sharing temporal images, or RX_VK_FSR3_ASYNC_COPY=1 copies them into depth/motion slots).
+bool async_safe();
 /// (2026-12-02, FSR3_INP1) Publishes the temporal chain's already-prepared reversed depth and actor-tracked motion for this
 /// frame directly to fsr3_inputs::take().
 void publish_temporal(VkImageView color, VkImageView depth, VkImage depth_image, VkImageView motion, VkImage motion_image,
                       uint32_t width, uint32_t height, const float jitter[2], const fsr3_math::Camera& camera, bool reset,
-                      uint64_t frame);
+                      uint64_t frame, VkCommandBuffer cmd = VK_NULL_HANDLE, uint8_t reset_reason = 0, float cut_val = 0.0f,
+                      bool faded_near_actor = false);
 /// How many frames take_motion gave the chain's motion to (for the frame generation's log lines)
 uint64_t motions_taken();
 /// (GM1) The renderer's own frame interpolation asks for these inputs (RX_VK_FG_GAMEMV or RX_VK_FG_DUMP with frame generation on)

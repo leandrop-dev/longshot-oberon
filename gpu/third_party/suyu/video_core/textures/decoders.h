@@ -23,7 +23,7 @@ constexpr u32 GOB_SIZE_Y_SHIFT = 3;
 constexpr u32 GOB_SIZE_Z_SHIFT = 0;
 constexpr u32 GOB_SIZE_SHIFT = GOB_SIZE_X_SHIFT + GOB_SIZE_Y_SHIFT + GOB_SIZE_Z_SHIFT;
 
-// (mkw-recomp) The Switch 2's GOB swizzle: the Tegra X1's (x bits 0-3, 5, 8 / y bits 4, 6, 7) with offset bits 5 and
+// (mkw-recomp) The NS2's GOB swizzle: the Tegra X1's (x bits 0-3, 5, 8 / y bits 4, 6, 7) with offset bits 5 and
 // 6 swapped (Eglantine's native tiling), so x bit 4 lands on 6 and y bit 1 on 5
 constexpr u32 SWIZZLE_X_BITS = 0b101001111;
 constexpr u32 SWIZZLE_Y_BITS = 0b010110000;

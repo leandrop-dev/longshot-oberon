@@ -1436,7 +1436,7 @@ void main() {
     pos.x <<= BYTES_PER_BLOCK_LOG2;
     uint swizzle = SwizzleOffset(pos.xy);
     if (native_tiling != 0u) {
-        // Switch 2 GOBs swap offset bits 5 and 6 (see block_linear_unswizzle_2d.comp).
+        // NS2 GOBs swap offset bits 5 and 6 (see block_linear_unswizzle_2d.comp).
         const uint difference = ((swizzle >> 5u) ^ (swizzle >> 6u)) & 1u;
         swizzle ^= (difference << 5u) | (difference << 6u);
     }

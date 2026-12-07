@@ -52,7 +52,7 @@ void hos_mem_init(uint64_t image_end) {
     hos_log("memory: %llu MB for the game (window %llu MB)", (unsigned long long)(hos_total_memory >> 20),
             (unsigned long long)(HOS_SPACE_END >> 20));
 #else
-    /* mkw-recomp: a Switch 2 application gets 9809 MB (Eglantine's KSystemControl, 12 GB arrangement) */
+    /* mkw-recomp: a NS2 application gets 9809 MB (Eglantine's KSystemControl, 12 GB arrangement) */
     hos_total_memory = (mb ? strtoull(mb, NULL, 0) : 9809ULL) << 20;
 #endif
 }

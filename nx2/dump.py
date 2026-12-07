@@ -1,13 +1,13 @@
-"""What a dump is: program id, Switch 1 or Switch 2, modules, build ids, SDK, graphics API, romfs size.
+"""What a dump is: program id, Switch 1 or NS2, modules, build ids, SDK, graphics API, romfs size.
 
 Reads the user's decrypted dump in place (exefs/ + romfs/); writes nothing into the repository. With --set it
 records the dump's folder in work/dump.txt (ignored by git), where nx2/kit.py finds it.
 
-Switch 1 or Switch 2 is decided from several independent signals, all of which must agree:
-  - the program id's prefix (Switch 1 titles are 01xx..., Switch 2 ones 04xx...);
-  - main.npdm's ACID layout (the Switch 1 ACID has its magic at +0x200; the Switch 2 one does not);
-  - the services the npdm allows (Switch 1 games open nvdrv and vi:u for NVN; Switch 2 ones go through nx2 gs/gpu);
-  - DT_RELR packed relocations (the Switch 2 toolchain emits them; the Switch 1 one emits RELA only);
+Switch 1 or NS2 is decided from several independent signals, all of which must agree:
+  - the program id's prefix (Switch 1 titles are 01xx..., NS2 ones 04xx...);
+  - main.npdm's ACID layout (the Switch 1 ACID has its magic at +0x200; the NS2 one does not);
+  - the services the npdm allows (Switch 1 games open nvdrv and vi:u for NVN; NS2 ones go through nx2 gs/gpu);
+  - DT_RELR packed relocations (the NS2 toolchain emits them; the Switch 1 one emits RELA only);
   - ARMv8.1+ instructions in main (Cortex-A78C: PAC returns, LSE atomics, LDAPR; the A57 has none of them);
   - the NVN names in main (NVN2 adds DLSS and mesh-task procs) and the shader container names in romfs
     (Nin_NX_NVN for Maxwell, Nin_Ounce_NVN2 for Ampere).
@@ -176,7 +176,7 @@ def main():
     sdk_m = next((m for m in mods if m.name == "sdk"), None)
     if main_m:
         c = arm_v81_census(main_m)
-        print("main .text ARMv8.1+ (Switch 2 CPU) forms: " + ", ".join("%s %s" % (k, "{:,}".format(v)) for k, v in c.items()))
+        print("main .text ARMv8.1+ (NS2 CPU) forms: " + ", ".join("%s %s" % (k, "{:,}".format(v)) for k, v in c.items()))
         v81 = c["RETAA/RETAB"] + c["PACIBSP/PACIASP"] + c["LSE (LDADD..SWP)"] + c["CAS/CASP"] + c["LDAPR"]
         votes["ARMv8.1+ in main"] = 2 if v81 > c["words"] // 2000 else 1
         nvn = sorted(set(strings_with(main_m, rb"nvn[A-Z][A-Za-z0-9]{3,80}\0", limit=100000)))

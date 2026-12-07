@@ -106,8 +106,12 @@ void main() {
     // (2026-12-03, FL2) pc.fl > 0 enables FL1; pc.fl >= 2 or < 0 (FSR 3.1 FI) disables the legacy unmoved 3x3 fade_clamp
     // (FS7), which smeared/double-exposed moving scenes during area-entry fades. Evaluate FL1 before HB1 so bright scene
     // islands split by a dark doorway under a fullscreen fade are never hijacked as "moving HUD pieces".
-    const bool fl_on = pc.fl > 0;
-    const bool no_clamp = pc.fl >= 2 || pc.fl < 0;
+    // (2026-12-07, G2, RX_VK_FG_HUD_BLEND=1) Bit 3 (value +/-8) enables smooth temporal cross-fade for changing unknown-alpha
+    // HUD overlays (hum notes, song staff, fading prompts) over the interpolated 60 fps scene; off by default.
+    const bool hud_blend = (abs(pc.fl) & 8) != 0;
+    const int fl_base = pc.fl >= 0 ? (pc.fl & 7) : -((-pc.fl) & 7);
+    const bool fl_on = fl_base > 0;
+    const bool no_clamp = fl_base >= 2 || fl_base < 0;
     if (fl_on && pc.pq == 0 && imageLoad(fpar, ivec2(15, 0)).r == 0xFADE0001u) {
         const float Tc = fpf(0), Wc = fpf(1), sc_ = fpf(2), Tp0 = fpf(4), Wp0 = fpf(5), sp_ = fpf(6);
         const bool okc = sc_ >= 0.6 && Tc == Tc && Wc == Wc, okp = sp_ >= 0.6 && Tp0 == Tp0 && Wp0 == Wp0;
@@ -193,6 +197,23 @@ void main() {
                 const float Tc = own_w ? ocw : scw / nw, Tp = own_w ? opw : spw / nw, Tm = mix(Tp, Tc, pc.t);
                 if (own_w) imageStore(made, x, vec4(srgb(Tm * ml + (1.0 - Tm)), 1.0));
                 else imageStore(made, x, vec4(srgb(1.0 - (1.0 - linear(s)) * ((1.0 - Tm) > 0.0 ? (1.0 - Tm) / max(1.0 - Tc, 0.002) : 1.0)), 1.0));
+                return;
+            }
+        }
+        // (2026-12-07, G2, RX_VK_FG_HUD_BLEND=1) Smooth temporal blend for changing non-moving unknown-alpha overlays
+        // (fading/pulsing hum notes, song glows, prompt transitions) over the 60 fps interpolated scene; static pixels stay crisp.
+        if (hud_blend && pc.pq == 0 && g == x) {
+            const vec3 sl = linear(s), spl = linear(texelFetch(shown_prev, x, 0).rgb);
+            const vec3 cl = linear(texelFetch(scene_cur, x, 0).rgb), cpl = linear(texelFetch(scene_prev, x, 0).rgb);
+            const vec3 dc = sl - cl, dp = spl - cpl;
+            const vec3 ddiff = abs(dc - dp);
+            if (max(ddiff.r, max(ddiff.g, ddiff.b)) > 0.015) {
+                const vec3 ml = linear(imageLoad(made, x).rgb);
+                const bool additive = min(dc.r, min(dc.g, dc.b)) >= -0.02 && min(dp.r, min(dp.g, dp.b)) >= -0.02;
+                const float mag = max(max(abs(dc.r), max(abs(dc.g), abs(dc.b))), max(abs(dp.r), max(abs(dp.g), abs(dp.b))));
+                const float t_est = additive ? 1.0 : clamp(1.0 - mag, 0.0, 1.0);
+                const vec3 out_l = mix(spl, sl, pc.t) + t_est * (ml - mix(cpl, cl, pc.t));
+                imageStore(made, x, vec4(srgb(clamp(out_l, 0.0, 1.0)), 1.0));
                 return;
             }
         }

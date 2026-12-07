@@ -1,4 +1,4 @@
-"""Read a .nup package (a decrypted Switch 2 dump: titles, each with an exefs/ and a romfs/ tree) and extract it.
+"""Read a .nup package (a decrypted NS2 dump: titles, each with an exefs/ and a romfs/ tree) and extract it.
 
     python -I nx2/nup.py <file.nup>                      list the titles and their trees
     python -I nx2/nup.py <file.nup> --verify            read-only hashes/extents and expected game .zs headers

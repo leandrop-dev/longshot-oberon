@@ -188,11 +188,18 @@ void computeInterpolatedColor(FfxUInt32x2 iPxPos, out FfxFloat32x3 fInterpolated
             }
 
             // (2) Photometrically broken game MV vs clean dark-aware OF match on large MV disagreement
-            const FfxFloat32 maxOfErr = 0.022f + 0.06f * ofLum;
-            if (mvDiffPx > 6.0f && eOf < maxOfErr)
+            // (2026-12-07, G9/G10, RX_VK_FSR3_NEAR_TUNE=1 via dispatchFlags bit 16): require larger MV disagreement and
+            // clearer game-MV photometric failure so blocky 8x8 optical flow does not hijack smooth close-up Link surfaces.
+            const FfxBoolean bNearTune = (GetDispatchFlags() & (1u << 16)) != 0u;
+            const FfxFloat32 minMvDiff = bNearTune ? 14.0f : 6.0f;
+            const FfxFloat32 mvRamp    = bNearTune ? 14.0f : 10.0f;
+            const FfxFloat32 maxOfErr  = bNearTune ? (0.018f + 0.045f * ofLum) : (0.022f + 0.06f * ofLum);
+            if (mvDiffPx > minMvDiff && eOf < maxOfErr)
             {
-                const FfxFloat32 errGap  = eGm - ffxMax(eOf * 2.5f, maxOfErr);
-                const FfxFloat32 trustOf = ffxSaturate(errGap / (0.025f + 0.05f * ofLum)) * ffxSaturate((mvDiffPx - 6.0f) / 10.0f);
+                const FfxFloat32 gmFloor = bNearTune ? ffxMax(eOf * 3.5f, 0.08f + 0.14f * ofLum)
+                                                     : ffxMax(eOf * 2.5f, maxOfErr);
+                const FfxFloat32 errGap  = eGm - gmFloor;
+                const FfxFloat32 trustOf = ffxSaturate(errGap / (0.025f + 0.05f * ofLum)) * ffxSaturate((mvDiffPx - minMvDiff) / mvRamp);
                 if (trustOf > 0.0f)
                 {
                     fInterpolatedColor = ffxLerp(fInterpolatedColor, ofColor, trustOf);

@@ -8,7 +8,7 @@
 # Everything the build needs comes in deps/ (the release zip): clang/lld 18, Python with its packages, the PS5 payload
 # SDK, RADV (PS5_Mesa) and PS5_Vulkan's link tools, FFmpeg, zstd, the Vulkan headers and PS5_MihawkGen. Nothing is
 # downloaded and nothing needs installing. The only input is your game file: T2NhcmluYSBvZiBUaW1lIE5TMg==
-# (Switch 2) 1.1.1 as a .nup. Its title and update, the hashes the .nup holds for each file the build reads, and the
+# (NS2) 1.1.1 as a .nup. Its title and update, the hashes the .nup holds for each file the build reads, and the
 # game's program (EXEFS_SHA256 below) are checked before anything is built.
 #
 # A step that is done is not done again: after an interrupted run, run it again. Nothing made from your game leaves
@@ -23,7 +23,7 @@ set -euo pipefail
 export LC_ALL=C
 
 TITLE_ID=PPSA93339
-VERSION=3.0.1
+VERSION=3.1.0
 # (the game's program as the build lifts it, decompressed: the same from any good dump of 1.1.1)
 EXEFS_SHA256="2591fb99008d0814f8056c3f36b36790048ed857ff0ae2bb3a4c1e37b960a4de  main
 94c154d83cbaca00d092958cc2b3a0494d7308fe49de8cb33ece7e9e67303ea7  main.npdm

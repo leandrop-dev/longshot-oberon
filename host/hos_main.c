@@ -1730,7 +1730,9 @@ static void oot_camera_note(void) {
     static int on = -1;
     if (on < 0) {
         const char *g = getenv("RX_VK_FRAMEGEN");
-        on = (g && *g && *g != '0');
+        /* (2026-12-07) RX_VK_FRAMEGEN is now controlled live from longshot_options.ini (only RX_VK_FRAMEGEN=0 hard-disables it).
+           Keep camera yaw/pitch tracking active whenever not hard-disabled so FSR3 camera-cut / FG motion tracking always work. */
+        on = !(g && *g == '0');
     }
     if (!on) return;
     const uint64_t manager = oot_camera_u64(oot_camera_u64(0x84ca6bc0ULL));
@@ -2432,9 +2434,8 @@ int main(int argc, char **argv) {
            program share 13.2 GB: the handheld profile, textures of at most 512 texels, the largest left out and every ASTC one
            kept as BC3. At 1024 texels Kokiri Forest had ~1 GB free but Hyrule Castle Town ran out on arrival (std::bad_alloc
            with 32 MiB left, two runs of three ending there); at 512 the town has 180-500 MiB free and plays. The game runs
-           at 26-40 fps in the forest on these cores with the GPU half idle:
-           PS5_MihawkGen's network makes every other frame, shown on an even line (65 fps out of 33); FSR 3.1's frame
-           interpolation is off (RX_VK_FSR_FG=1 puts it back where RX_VK_MIHAWKGEN=0 leaves the frame to it). */
+           at 26-40 fps in the forest on these cores with the GPU half idle: FSR 3.1 frame interpolation
+           (RX_VK_FSR_FG=1) makes the intermediate frames on the async compute queue (RX_VK_FG_ASYNC=1). */
         /* (base PS5) The console's model decides the profile below, before the console's defaults: every value is set with
            overwrite 0, so longshot_env.txt (read above) still decides each one, then this profile, then the defaults.
            The GPU hang: the driver's native task/mesh path stalls the base console's GPU at the first 3D frame (RX_VK_NO_MESH=1
@@ -2468,9 +2469,6 @@ int main(int argc, char **argv) {
         if (hos_ps5_is_base()) {
             static const char *const base_profile[][2] = {
                 {"RX_VK_FORCE_MESH_FALLBACK", "1"},
-                {"HOS_OUTPUT_RES", "3"},
-                {"HOS_DYNRES", "0"},
-                {"HOS_RES_SCALE", "0.75"},
                 {"HOS_PS5_CPU", "1"},
                 {"RX_VK_VRAM_MB", "768"},
                 {"RX_VK_FB_MAX_DRAWS", "16"},   /* (the records an indirect fallback draw is taken to: RX_VK_FB_MULTI) */
@@ -2481,7 +2479,6 @@ int main(int argc, char **argv) {
                 {"RX_VK_CAPTURE", "0"},
                 {"HOS_PS5_TEX_RESERVE_MB", "2048"},
                 {"RX_VK_GPU_HANG_SEC", "3"},
-                {"RX_VK_FRAMEGEN", "0"},
                 {"RX_VK_PRESENT_AHEAD", "0"},   /* (2026-11-28, PA1: on the console a set's presents went out back to back, <7 ms then 33: off, an even 16.7) */
                 {"RX_VK_FG_GAMEMV", "1"},   /* (2026-11-28, GM1: the scene's own motion per pixel where it fits: the stairs' tearing nearly gone on the console, bad pixels 4-6x fewer in 24 dumps) */
                 /* (klog_3: Longshot's compaction gave back 1,376 MB of image blocks over a Kokiri Forest and Deku Tree run; with it
@@ -2503,12 +2500,10 @@ int main(int argc, char **argv) {
 			{"HOS_HANDHELD", "1"},
 			{"HOS_SCENE_NATIVE", "1"},
 			{"HOS_FIX_RES", "1"},
-			{"HOS_OUTPUT_RES", "3"},
-			{"HOS_RES_SCALE", "0.75"},
 			{"HOS_RES_LOG", "1"},
 			{"RX_VK_TEX_MAX_DIM", "256"},
 			{"RX_VK_TEX_SKIP_MB", "16"},
-			{"RX_VK_ASTC_BC_MB", "0"}, {"RX_VK_FRAMEGEN_MULT", "2"}, {"RX_VK_PACE", "1"},
+			{"RX_VK_ASTC_BC_MB", "0"}, {"RX_VK_PACE", "1"},
 			{"RX_VK_FSR_FG", "0"},
 			{"RX_VK_ASTC_BC_ALL", "1"},
             /* (every shader translated before the first play, where hookshot_shaders.bin is beside the game, without the

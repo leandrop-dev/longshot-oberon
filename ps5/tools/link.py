@@ -77,10 +77,13 @@ def main():
 
     run(cc(["-std=c++20", "-O2", "-fno-exceptions", "-fno-rtti", "-c", os.path.join(native, "app_crt.cpp"), "-o",
             os.path.join(obj, "app_crt.o")]))
-    for library, source in (("libSceAgc", "vendor/ps5/sdk/stubs/agc_canary_link_stub.c"),
-                            ("libSceAgcDriver", "vendor/ps5/sdk/stubs/agc_driver_canary_link_stub.c")):
+    # (2026-12-06) and libSceAudioIn, the DualSense's microphone (host/ps5/ps5_mic.h): the SDK has no stub of it, ours is in
+    # ps5/stubs/ (after PS5_Grapnel's and PS5_RetroArch's)
+    for library, source in (("libSceAgc", os.path.join(vulkan, "vendor", "ps5", "sdk", "stubs", "agc_canary_link_stub.c")),
+                            ("libSceAgcDriver", os.path.join(vulkan, "vendor", "ps5", "sdk", "stubs", "agc_driver_canary_link_stub.c")),
+                            ("libSceAudioIn", os.path.join(ROOT, "ps5", "stubs", "libSceAudioIn_link_stub.c"))):
         o = os.path.join(obj, library + "_stub.o")
-        run(cc(["-std=c11", "-O2", "-fPIC", "-c", os.path.join(vulkan, *source.split("/")), "-o", o]))
+        run(cc(["-std=c11", "-O2", "-fPIC", "-c", source, "-o", o]))
         run(prospero_lld(["--shared", "-soname", library + ".prx", "-o", os.path.join(stubs, library + ".so"), o]))
     heapwrap = os.path.join(work, "link", "heapwrap")
     run([ar, "x", os.path.join(sdk, "target", "lib", "libps5platform.a"), "heap_wrap.o"], cwd=heapwrap)
@@ -156,7 +159,8 @@ def main():
              os.path.join(ffmpeg, "lib", "libavcodec.a"), os.path.join(ffmpeg, "lib", "libswscale.a"),
              os.path.join(ffmpeg, "lib", "libavutil.a"), os.path.join(ffmpeg, "lib", "libdav1d.a"),
              os.path.join(deps, "zstd", "lib", "libzstd.a"),
-             os.path.join(stubs, "libSceAgc.so"), os.path.join(stubs, "libSceAgcDriver.so")] + inputs + ["--as-needed"] + sos
+             os.path.join(stubs, "libSceAgc.so"), os.path.join(stubs, "libSceAgcDriver.so"),
+             os.path.join(stubs, "libSceAudioIn.so")] + inputs + ["--as-needed"] + sos
         # (a response file: the command is past what Windows takes on one line)
         rsp = os.path.join(work, "link", "link.rsp")
         cmd = prospero_lld(args)
@@ -169,7 +173,8 @@ def main():
     start = time.time()
     link(extra)
     exported = set()
-    for library in sos + [os.path.join(stubs, "libSceAgc.so"), os.path.join(stubs, "libSceAgcDriver.so")]:
+    for library in sos + [os.path.join(stubs, "libSceAgc.so"), os.path.join(stubs, "libSceAgcDriver.so"),
+                          os.path.join(stubs, "libSceAudioIn.so")]:
         if os.path.basename(library) in ("libkernel_sys.so", "libScePosixForWebKit.so"):
             continue
         r = subprocess.run([nm, "-D", "--defined-only", library], capture_output=True, text=True)
@@ -212,7 +217,8 @@ def main():
         die("link.py: .bss %.1f MB is over PS5_BSS_LIMIT_MB=%d" % (zero / 2**20, limit >> 20))
     new = os.path.join(work, "eboot.elf.new")
     run([tool, "link", "--in", elf, "--out", new, "--stub-dir", lib, "--stub", os.path.join(stubs, "libSceAgc.so"),
-         "--stub", os.path.join(stubs, "libSceAgcDriver.so"), "--module-sdk", "0x02000009", "--companion-sdk", "0x08050001",
+         "--stub", os.path.join(stubs, "libSceAgcDriver.so"), "--stub", os.path.join(stubs, "libSceAudioIn.so"),
+         "--module-sdk", "0x02000009", "--companion-sdk", "0x08050001",
          "--file-name", "eboot.elf"])
     title_id = json.load(open(param))["titleId"]
     app = os.path.join(env.get("PS5_DIST") or os.path.join(ROOT, "dist"), title_id)   # (PS5_DIST: a test link elsewhere)

@@ -126,7 +126,7 @@ int hos_cores(void) {
     static int n;
     if (!n) {
         const char *e = getenv("HOS_CORES");
-        n = e && atoi(e) >= 1 && atoi(e) <= 8 ? atoi(e) : 6;   /* (mkw-recomp: a Switch 2 application's six) */
+        n = e && atoi(e) >= 1 && atoi(e) <= 8 ? atoi(e) : 6;   /* (mkw-recomp: a NS2 application's six) */
         if (!e && hos_game_cores()) n = hos_game_cores();   /* (totk_cores.c: the game set up for more cores) */
     }
     return n;
@@ -509,8 +509,10 @@ void hos_thread_wake(HosThread *t) {
 HosThread *hos_thread_of(uint64_t guest_tt) {
     HosThread *r = NULL;
     AcquireSRWLockShared(&threads_lock);
+    /* A ThreadType address can outlive the record that first used it. Registry order is not creation order: a destroy
+       fills its hole with the last entry. The record created last on the address answers, whatever its position. */
     for (int i = 0; i < nthreads; i++)
-        if (threads[i]->guest_tt == guest_tt) { r = threads[i]; break; }
+        if (threads[i]->guest_tt == guest_tt && (!r || threads[i]->id > r->id)) r = threads[i];
     ReleaseSRWLockShared(&threads_lock);
     return r;
 }

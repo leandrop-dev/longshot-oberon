@@ -31,11 +31,15 @@ static volatile int64_t menu_seen_ns;
    the cap fell to 30 and frame generation took the frames to 60 again. Their screens update every game frame (MT1: x150 in 5 s
    at 30), so a short tail is enough: HOS_MENU_QUICK_MS (default 100; 250: as before). The pause menu's pages keep 250 ms) */
 static volatile int64_t quick_seen_ns;
+static int fg_quick_menu_mode(void);
 static int64_t quick_ns(void) {
     static int64_t v = -1;
     if (v < 0) {
         const char *e = getenv("HOS_MENU_QUICK_MS");
-        const long long ms = e ? atoll(e) : 100;
+        /* (2026-12-07, G8) Mode 2 keeps L1/R1 at native 60 fps and skips fsr3fi::reset(); use a tight 50 ms tail (~2-3 frames
+           at 60 fps, safely above any single frame time so it never flickers while open, and exits within ~1-2 frames on close). */
+        const long long def_ms = fg_quick_menu_mode() == 2 ? 50 : 100;
+        const long long ms = e ? atoll(e) : def_ms;
         v = (ms < 20 ? 20 : ms > 1000 ? 1000 : ms) * 1000000LL;
     }
     return v;
@@ -47,6 +51,22 @@ static volatile int64_t hud_seen_ns;
 int hos_oot_hud_gone(void) {
     const int64_t h = __atomic_load_n(&hud_seen_ns, __ATOMIC_RELAXED);
     return h != 0 && hos_now_ns() - h > 150000000LL;
+}
+static int fg_quick_menu_mode(void) {
+    static int m = -1;
+    if (m < 0) {
+        const char *e = getenv("RX_VK_FG_QUICK_MENU");
+        m = (e && *e) ? atoi(e) : 2;   /* (2026-12-07, G8: mode 2 default — 60 fps quick menu + smooth 50 ms exit; =0: legacy) */
+    }
+    return m;
+}
+int hos_oot_pause_menu_open(void) {   /* (2026-12-07, G8) 1: pause/panel/options menu updated within last 250 ms */
+    const int64_t t = __atomic_load_n(&menu_seen_ns, __ATOMIC_RELAXED);
+    return t && hos_now_ns() - t < 250000000LL;
+}
+int hos_oot_quick_menu_open(void) {   /* (2026-12-07, G8) 1: L1/R1 quick-select menu updated within MQ1's tail */
+    const int64_t q = __atomic_load_n(&quick_seen_ns, __ATOMIC_RELAXED);
+    return q && hos_now_ns() - q < quick_ns();
 }
 int hos_oot_menu_open(void) {   /* 1: the pause or panel menu updated within the last 250 ms, a quick menu within MQ1's tail */
     const int64_t now = hos_now_ns();
@@ -108,6 +128,11 @@ int hos_oot_menu_pages(void) {   /* (MC1) hos_oot_menu_open, or a page opened fr
     const int64_t t = __atomic_load_n(&chain_seen_ns, __ATOMIC_RELAXED);
     return t && hos_now_ns() - t < 250000000LL && hos_oot_hud_gone();
 }
+int hos_oot_pause_pages(void) {  /* (2026-12-07, MC1+G8) pause/panel/options menu or chained page (Load/Save/Autosave), excluding L1/R1 quick menus */
+    if (hos_oot_pause_menu_open()) return 1;
+    const int64_t t = __atomic_load_n(&chain_seen_ns, __ATOMIC_RELAXED);
+    return t && hos_now_ns() - t < 250000000LL && hos_oot_hud_gone();
+}
 #include <stdio.h>
 #include <stdlib.h>
 /* (2026-12-01, MT1) HOS_MENU_SCREENS=1: every kind of menu screen the game updates (its vtable, as an offset in the module), logged
@@ -143,7 +168,15 @@ static void sprint_menu_tick(uint64_t screen) {
     menu_screens_note(vt);   /* (MT1) */
     const int hud = vt == g_module_base + 0x84c0b710ULL || vt == g_module_base + 0x84c08300ULL || vt == g_module_base + 0x84c0afe0ULL;
     if (hud) {
-        __atomic_store_n(&hud_seen_ns, hos_now_ns(), __ATOMIC_RELAXED);
+        const int64_t now = hos_now_ns();
+        __atomic_store_n(&hud_seen_ns, now, __ATOMIC_RELAXED);
+        /* (2026-12-07, G8) Start/Pause menu clean exit: once the gameplay HUD is ticking again AND the pause menu itself
+           has stopped updating for > 50 ms (~3 frames at 60 fps), clear menu_seen_ns immediately instead of lingering for
+           250 ms. Keeps the full 250 ms margin while inside pause tabs/Load dialogs (where HUD does not tick). */
+        if (fg_quick_menu_mode() == 2) {
+            const int64_t m = __atomic_load_n(&menu_seen_ns, __ATOMIC_RELAXED);
+            if (m && now - m > 50000000LL) __atomic_store_n(&menu_seen_ns, 0, __ATOMIC_RELAXED);
+        }
         menu_chain_clear();   /* (MC1: back in play) */
     }
     if (vt == g_module_base + 0x84c0baa8ULL || vt == g_module_base + 0x84c08aa0ULL ||

@@ -85,7 +85,7 @@ extern std::atomic<bool> par_active;   // (vk_replay.cpp: a parallel replay's se
     A(vkCmdClearColorImage) A(vkCmdClearDepthStencilImage) A(vkCmdClearAttachments) V(vkCmdFillBuffer) A(vkCmdUpdateBuffer)          \
     V(vkCmdBeginQuery) V(vkCmdEndQuery)                                                                                            \
     V(vkCmdBindPipeline) A(vkCmdBindDescriptorSets) V(vkCmdBindIndexBuffer) A(vkCmdBindVertexBuffers2) A(vkCmdPushConstants)        \
-    A(vkCmdPushDescriptorSetKHR)                                                                                                   \
+    A(vkCmdPushDescriptorSetKHR) A(vkCmdPushDescriptorSetWithTemplateKHR)                                                          \
     A(vkCmdSetViewport) A(vkCmdSetScissor) A(vkCmdSetViewportWithCount) A(vkCmdSetScissorWithCount) A(vkCmdSetBlendConstants)       \
     V(vkCmdSetStencilReference) V(vkCmdSetStencilCompareMask) V(vkCmdSetStencilWriteMask) V(vkCmdSetStencilOp) V(vkCmdSetDepthBias) \
     V(vkCmdSetDepthBiasEnable) V(vkCmdSetLineWidth) V(vkCmdSetDepthBoundsTestEnable) V(vkCmdSetCullMode) V(vkCmdSetFrontFace)       \
@@ -104,7 +104,7 @@ extern std::atomic<bool> par_active;   // (vk_replay.cpp: a parallel replay's se
     K(vkWaitForFences) K(vkResetFences) K(vkWaitSemaphores) K(vkGetSemaphoreCounterValue)                                         \
     K(vkGetQueryPoolResults) K(vkResetQueryPool) K(vkGetQueueCheckpointDataNV) K(vkGetDeviceFaultInfoEXT) K(vkResetDescriptorPool)  \
     K(vkDestroyBuffer) K(vkDestroyImage) K(vkDestroyImageView) K(vkDestroyBufferView) K(vkDestroySampler) K(vkDestroyPipeline)      \
-    K(vkDestroyPipelineLayout) K(vkDestroyDescriptorSetLayout) K(vkDestroyDescriptorPool) K(vkDestroyQueryPool)                   \
+    K(vkDestroyPipelineLayout) K(vkDestroyDescriptorSetLayout) K(vkDestroyDescriptorUpdateTemplate) K(vkDestroyDescriptorPool) K(vkDestroyQueryPool) \
     K(vkDestroyShaderModule) K(vkDestroyPipelineCache) K(vkDestroyFence) K(vkDestroySemaphore) K(vkDestroySwapchainKHR)           \
     K(vkDestroySurfaceKHR) K(vkDestroyDevice) K(vkDestroyInstance) K(vkFreeMemory)                                                 \
     M(vmaDestroyBuffer) M(vmaDestroyImage) M(vmaInvalidateAllocation) M(vmaFreeMemory)
@@ -116,7 +116,8 @@ enum Op : uint16_t {
     RX_REC_CALLS(RX_REC_OP, RX_REC_OP)
 #undef RX_REC_OP
     OP_COUNT,
-    OP_PART = OP_COUNT   // (RX_VK_RECORDER_PARTS: a part's end and submit, post_part; no vkCmd* call)
+    OP_PART = OP_COUNT,   // (RX_VK_RECORDER_PARTS: a part's end and submit, post_part; no vkCmd* call)
+    OP_UPDATE_SET         // (vkUpdateDescriptorSetWithTemplate + vkCmdBindDescriptorSets)
 };
 inline const char* op_name(uint32_t op) {
     static const char* const names[] = {
@@ -124,7 +125,8 @@ inline const char* op_name(uint32_t op) {
         RX_REC_CALLS(RX_REC_NAME, RX_REC_NAME)
 #undef RX_REC_NAME
     };
-    return op < OP_COUNT ? names[op] : op == OP_PART ? "a part's end and submit" : "?";
+    return op < OP_COUNT ? names[op] : op == OP_PART ? "a part's end and submit"
+         : op == OP_UPDATE_SET ? "descriptor set template update+bind" : "?";
 }
 
 /// (THREAD) where the producer waited for the recorder: each boundary call, then the recorder's own reasons
@@ -184,6 +186,9 @@ inline bool g_idle_wait = false;
 /// (THREAD) RX_VK_RECORDER_PARTS: the hand-off by part (the header's comment). mode_init sets it from the switch, on unless =0;
 /// false until then, so the checks that set a mode themselves keep a boundary's drain unless they turn it on
 inline std::atomic<bool> g_parts{false};
+/// (THREAD) RX_VK_RECORDER_FAST: compact POD fast-path encoding, exact-size ring reservation, and direct switch dispatch
+/// (on by default; 0 = legacy closure path; HOS_AB may flip between recordings in vk_replay.cpp begin_recording)
+inline std::atomic<bool> g_fast{true};
 /// (THREAD, parts) a part's packets published in chunks of this many bytes while it is translated (a part of 512 draws is
 /// ~100-200 KB: most go over at their end, in one batch; a longer one is begun on by the recorder before its end). Tests change it
 inline size_t g_chunk_bytes = size_t(256) << 10;
@@ -232,6 +237,10 @@ inline int mode_init() {
         {   // (RX_VK_RECORDER_PARTS: on unless 0/off/false/no)
             const char* pe = getenv("RX_VK_RECORDER_PARTS");
             g_parts.store(!(pe && env_value_off(pe)), std::memory_order_relaxed);
+        }
+        {   // (Longshot #2968, RX_VK_RECORDER_FAST: on unless 0/off/false/no)
+            const char* fe = getenv("RX_VK_RECORDER_FAST");
+            g_fast.store(!(fe && env_value_off(fe)), std::memory_order_relaxed);
         }
     }
     int was = -1;
@@ -603,13 +612,37 @@ struct Recorder {
     }
     /// (the producer) `need` contiguous-or-not free bytes: waits for the recorder (backpressure) when the ring has less
     void wait_room(uint64_t need) {
-        if (cap - (w - r_seen) >= need) return;
+        if (cap - (w - r_seen) >= need) [[likely]] return;
         r_seen = R.load(std::memory_order_acquire);
         if (cap - (w - r_seen) >= need) return;
         flush();   // (what the recorder is to make room by running)
         const uint64_t t0 = now_ns();
         spin([&] { return cap - (w - (r_seen = R.load(std::memory_order_acquire))) >= need; });
         note_wait(B_RING_FULL, now_ns() - t0, true);
+    }
+    /// (the producer, fast POD path) `need` contiguous 16-aligned bytes (sizeof(Packet) <= need <= room); wraps cleanly at tail
+    Packet* reserve_exact(size_t need) {
+        size_t off = (size_t)(w & mask), tail = cap - off;
+        if (tail < need) [[unlikely]] {
+            wait_room(tail + need);
+            if (tail >= sizeof(Packet)) {
+                Packet* mk = reinterpret_cast<Packet*>(base + off);
+                mk->run = nullptr, mk->next = nullptr, mk->op = 0, mk->size = 0;
+            }
+            w += tail;   // (published with the next packet)
+            off = 0;
+        } else {
+            wait_room(need);
+        }
+        return reinterpret_cast<Packet*>(base + off);
+    }
+    void publish_bytes(size_t need) {
+        w += need;
+        if (parts) {
+            if (w - w_pub >= chunk) [[unlikely]] flush();
+            return;
+        }
+        if (w - w_pub >= batch || sleeping.load(std::memory_order_relaxed)) [[unlikely]] flush();
     }
     /// (the producer, an encoder starting) the next packet's place, with `room` contiguous bytes: its header, and the end of what it
     /// may use. Never more than `room`, even when the ring has more free: whether a packet is made directly depends on its size
@@ -771,38 +804,209 @@ inline bool Recorder::idle(uint64_t r, uint64_t& seen, uint64_t& last_log) {
     }
     return true;
 }
+inline void fast_pod_sentinel(const Packet*) { recorder_fatal("fast_pod_sentinel called indirectly"); }
+#ifdef VKAPI_PTR
+struct PodCbU32 { VkCommandBuffer cb; uint32_t a; };
+struct PodCbU32x2 { VkCommandBuffer cb; uint32_t a, b; };
+struct PodCbU32x3 { VkCommandBuffer cb; uint32_t a, b, c; };
+struct PodCbU32x4 { VkCommandBuffer cb; uint32_t a, b, c, d; };
+struct PodDrawIndexed { VkCommandBuffer cb; uint32_t a, b, c; int32_t d; uint32_t e; };
+struct PodBindPipeline { VkCommandBuffer cb; VkPipelineBindPoint bp; VkPipeline pipe; };
+struct PodBindIndexBuffer { VkCommandBuffer cb; VkBuffer buf; VkDeviceSize off; VkIndexType it; };
+struct PodDepthBias { VkCommandBuffer cb; float a, b, c; };
+struct PodBlendConstants { VkCommandBuffer cb; float b[4]; };
+struct PodPushConstants { VkCommandBuffer cb; VkPipelineLayout layout; VkShaderStageFlags stages; uint32_t offset, size; uint8_t has_values; };
+struct PodBindVertexBuffers2 { VkCommandBuffer cb; uint32_t first, n; uint8_t has_bufs, has_offs, has_sizes, has_strides; };
+struct PodCountArray { VkCommandBuffer cb; uint32_t n; uint8_t has_data; };
+struct PodFirstCountArray { VkCommandBuffer cb; uint32_t first, n; uint8_t has_data; };
+
+#ifndef RX_EXIT_DLL
+inline void dispatch_fast(const Packet* p) {
+    switch (p->op) {
+    case OP_vkCmdBindPipeline: {
+        const auto* a = reinterpret_cast<const PodBindPipeline*>(p + 1);
+        ::vkx::vkCmdBindPipeline(a->cb, a->bp, a->pipe);
+        break;
+    }
+    case OP_vkCmdDraw: {
+        const auto* a = reinterpret_cast<const PodCbU32x4*>(p + 1);
+        ::vkx::vkCmdDraw(a->cb, a->a, a->b, a->c, a->d);
+        break;
+    }
+    case OP_vkCmdDrawIndexed: {
+        const auto* a = reinterpret_cast<const PodDrawIndexed*>(p + 1);
+        ::vkx::vkCmdDrawIndexed(a->cb, a->a, a->b, a->c, a->d, a->e);
+        break;
+    }
+    case OP_vkCmdDrawMeshTasksEXT: {
+        const auto* a = reinterpret_cast<const PodCbU32x3*>(p + 1);
+        ::vkx::vkCmdDrawMeshTasksEXT(a->cb, a->a, a->b, a->c);
+        break;
+    }
+    case OP_vkCmdBindIndexBuffer: {
+        const auto* a = reinterpret_cast<const PodBindIndexBuffer*>(p + 1);
+        ::vkx::vkCmdBindIndexBuffer(a->cb, a->buf, a->off, a->it);
+        break;
+    }
+    case OP_vkCmdSetDepthTestEnable: {
+        const auto* a = reinterpret_cast<const PodCbU32*>(p + 1);
+        ::vkx::vkCmdSetDepthTestEnable(a->cb, a->a);
+        break;
+    }
+    case OP_vkCmdSetDepthWriteEnable: {
+        const auto* a = reinterpret_cast<const PodCbU32*>(p + 1);
+        ::vkx::vkCmdSetDepthWriteEnable(a->cb, a->a);
+        break;
+    }
+    case OP_vkCmdSetCullMode: {
+        const auto* a = reinterpret_cast<const PodCbU32*>(p + 1);
+        ::vkx::vkCmdSetCullMode(a->cb, a->a);
+        break;
+    }
+    case OP_vkCmdSetFrontFace: {
+        const auto* a = reinterpret_cast<const PodCbU32*>(p + 1);
+        ::vkx::vkCmdSetFrontFace(a->cb, static_cast<VkFrontFace>(a->a));
+        break;
+    }
+    case OP_vkCmdSetPrimitiveTopology: {
+        const auto* a = reinterpret_cast<const PodCbU32*>(p + 1);
+        ::vkx::vkCmdSetPrimitiveTopology(a->cb, static_cast<VkPrimitiveTopology>(a->a));
+        break;
+    }
+    case OP_vkCmdSetPrimitiveRestartEnable: {
+        const auto* a = reinterpret_cast<const PodCbU32*>(p + 1);
+        ::vkx::vkCmdSetPrimitiveRestartEnable(a->cb, a->a);
+        break;
+    }
+    case OP_vkCmdSetStencilTestEnable: {
+        const auto* a = reinterpret_cast<const PodCbU32*>(p + 1);
+        ::vkx::vkCmdSetStencilTestEnable(a->cb, a->a);
+        break;
+    }
+    case OP_vkCmdSetBlendConstants: {
+        const auto* a = reinterpret_cast<const PodBlendConstants*>(p + 1);
+        ::vkx::vkCmdSetBlendConstants(a->cb, a->b);
+        break;
+    }
+    case OP_vkCmdSetStencilReference: {
+        const auto* a = reinterpret_cast<const PodCbU32x2*>(p + 1);
+        ::vkx::vkCmdSetStencilReference(a->cb, a->a, a->b);
+        break;
+    }
+    case OP_vkCmdSetDepthBias: {
+        const auto* a = reinterpret_cast<const PodDepthBias*>(p + 1);
+        ::vkx::vkCmdSetDepthBias(a->cb, a->a, a->b, a->c);
+        break;
+    }
+    case OP_vkCmdSetDepthBiasEnable: {
+        const auto* a = reinterpret_cast<const PodCbU32*>(p + 1);
+        ::vkx::vkCmdSetDepthBiasEnable(a->cb, a->a);
+        break;
+    }
+    case OP_vkCmdSetDepthBoundsTestEnable: {
+        const auto* a = reinterpret_cast<const PodCbU32*>(p + 1);
+        ::vkx::vkCmdSetDepthBoundsTestEnable(a->cb, a->a);
+        break;
+    }
+    case OP_vkCmdSetRasterizerDiscardEnable: {
+        const auto* a = reinterpret_cast<const PodCbU32*>(p + 1);
+        ::vkx::vkCmdSetRasterizerDiscardEnable(a->cb, a->a);
+        break;
+    }
+    case OP_vkCmdPushConstants: {
+        const auto* h = reinterpret_cast<const PodPushConstants*>(p + 1);
+        ::vkx::vkCmdPushConstants(h->cb, h->layout, h->stages, h->offset, h->size,
+                                  h->has_values ? static_cast<const void*>(h + 1) : nullptr);
+        break;
+    }
+    case OP_vkCmdBindVertexBuffers2: {
+        const auto* h = reinterpret_cast<const PodBindVertexBuffers2*>(p + 1);
+        const uint8_t* src = reinterpret_cast<const uint8_t*>(h + 1);
+        const size_t b_bytes = (size_t)h->n * sizeof(VkBuffer);
+        const size_t d_bytes = (size_t)h->n * sizeof(VkDeviceSize);
+        const VkBuffer* b = h->has_bufs ? reinterpret_cast<const VkBuffer*>(src) : nullptr;
+        if (h->has_bufs) src += b_bytes;
+        const VkDeviceSize* o = h->has_offs ? reinterpret_cast<const VkDeviceSize*>(src) : nullptr;
+        if (h->has_offs) src += d_bytes;
+        const VkDeviceSize* s = h->has_sizes ? reinterpret_cast<const VkDeviceSize*>(src) : nullptr;
+        if (h->has_sizes) src += d_bytes;
+        const VkDeviceSize* st = h->has_strides ? reinterpret_cast<const VkDeviceSize*>(src) : nullptr;
+        ::vkx::vkCmdBindVertexBuffers2(h->cb, h->first, h->n, b, o, s, st);
+        break;
+    }
+    case OP_vkCmdSetViewportWithCount: {
+        const auto* h = reinterpret_cast<const PodCountArray*>(p + 1);
+        ::vkx::vkCmdSetViewportWithCount(h->cb, h->n, h->has_data ? reinterpret_cast<const VkViewport*>(h + 1) : nullptr);
+        break;
+    }
+    case OP_vkCmdSetScissorWithCount: {
+        const auto* h = reinterpret_cast<const PodCountArray*>(p + 1);
+        ::vkx::vkCmdSetScissorWithCount(h->cb, h->n, h->has_data ? reinterpret_cast<const VkRect2D*>(h + 1) : nullptr);
+        break;
+    }
+    case OP_vkCmdSetColorBlendEnableEXT: {
+        const auto* h = reinterpret_cast<const PodFirstCountArray*>(p + 1);
+        ::vkx::vkCmdSetColorBlendEnableEXT(h->cb, h->first, h->n, h->has_data ? reinterpret_cast<const VkBool32*>(h + 1) : nullptr);
+        break;
+    }
+    case OP_vkCmdSetColorWriteMaskEXT: {
+        const auto* h = reinterpret_cast<const PodFirstCountArray*>(p + 1);
+        ::vkx::vkCmdSetColorWriteMaskEXT(h->cb, h->first, h->n,
+                                         h->has_data ? reinterpret_cast<const VkColorComponentFlags*>(h + 1) : nullptr);
+        break;
+    }
+    default: recorder_fatal("unexpected fast_pod op");
+    }
+}
+#endif
+#endif
 inline void Recorder::loop() {
-    uint64_t r = R.load(std::memory_order_relaxed), seen = r, last_log = now_ns(), n = 0, busy0 = 0;
+    uint64_t r = R.load(std::memory_order_relaxed), r_pub = r, seen = r, last_log = now_ns(), n = 0, busy0 = 0;
+    const size_t r_batch = std::min<size_t>(65536, cap / 4);
     const bool poison = g_poison.load(std::memory_order_relaxed);
     for (;;) {
-        if (r == seen && (seen = W.load(std::memory_order_acquire)) == r) {
-            if (busy0) busy_ns.fetch_add(now_ns() - busy0, std::memory_order_relaxed), busy0 = 0;
-            if (n) packets.fetch_add(n, std::memory_order_relaxed), n = 0;
-            notify_parts();   // (parts: a thread asleep in spin() for R)
-            if (!idle(r, seen, last_log)) return;
-            continue;
+        if (r == seen) {
+            if (r != r_pub) R.store(r, std::memory_order_release), r_pub = r;
+            if ((seen = W.load(std::memory_order_acquire)) == r) {
+                if (busy0) busy_ns.fetch_add(now_ns() - busy0, std::memory_order_relaxed), busy0 = 0;
+                if (n) packets.fetch_add(n, std::memory_order_relaxed), n = 0;
+                notify_parts();   // (parts: a thread asleep in spin() for R)
+                if (!idle(r, seen, last_log)) return;
+                continue;
+            }
         }
         if (!busy0) busy0 = now_ns();
         const size_t off = (size_t)(r & mask), tail = cap - off;
         const Packet* p = reinterpret_cast<const Packet*>(base + off);
-        if (tail < sizeof(Packet) || !p->run) {   // (the ring's tail: the next packet is at its start)
+        if (tail < sizeof(Packet) || !p->run) [[unlikely]] {   // (the ring's tail: the next packet is at its start)
             r += tail;
-            R.store(r, std::memory_order_release);
+            if (r - r_pub >= r_batch) R.store(r, std::memory_order_release), r_pub = r;
             continue;
         }
         const bool part = p->op == OP_PART;
-        const uint64_t p0 = part ? now_ns() : 0;
-        p->run(p);
-        if (part) {
-            const uint64_t d = now_ns() - p0;
-            part_ns.fetch_add(d, std::memory_order_relaxed);
-            if (d > part_max.load(std::memory_order_relaxed)) part_max.store(d, std::memory_order_relaxed);
+        size_t len;
+        if (p->run == &fast_pod_sentinel) [[likely]] {
+            len = p->size;
+#if defined(VKAPI_PTR) && !defined(RX_EXIT_DLL)
+            dispatch_fast(p);
+#endif
+        } else {
+            const uint64_t p0 = part ? now_ns() : 0;
+            p->run(p);
+            if (part) [[unlikely]] {
+                const uint64_t d = now_ns() - p0;
+                part_ns.fetch_add(d, std::memory_order_relaxed);
+                if (d > part_max.load(std::memory_order_relaxed)) part_max.store(d, std::memory_order_relaxed);
+            }
+            len = (size_t)(reinterpret_cast<const uint8_t*>(p->next) - reinterpret_cast<const uint8_t*>(p));
         }
-        const size_t len = (size_t)(reinterpret_cast<const uint8_t*>(p->next) - reinterpret_cast<const uint8_t*>(p));
-        if (poison) std::memset(base + off, 0xCD, len);
+        if (poison) [[unlikely]] std::memset(base + off, 0xCD, len);
         r += len, n++;
-        R.store(r, std::memory_order_release);
-        if (part) {   // (parts: its end and submit made; said after R, so that a slot's wait for it finds R past it: slot_begin)
+        if (part || r - r_pub >= r_batch) [[unlikely]] {
+            R.store(r, std::memory_order_release);
+            r_pub = r;
+        }
+        if (part) [[unlikely]] {   // (parts: its end and submit made; said after R, so that a slot's wait for it finds R past it: slot_begin)
             parts_done.store(parts_done.load(std::memory_order_relaxed) + 1, std::memory_order_seq_cst);
             parts_run.fetch_add(1, std::memory_order_relaxed);
             notify_parts();
@@ -1310,12 +1514,113 @@ struct Enc {
 #else
 #define RX_REC_PACKER __declspec(noinline) inline
 #endif
+inline bool fast_active() {
+#ifdef RX_EXIT_DLL
+    return false;
+#else
+    return g_fast.load(std::memory_order_relaxed);
+#endif
+}
+inline Packet* begin_fast(Recorder*& g, size_t need) {
+    if (g_mode.load(std::memory_order_relaxed) != THREAD || !fast_active()) [[unlikely]] return nullptr;
+    g = t_prod;
+    if (!g) [[unlikely]] return nullptr;
+    if (!g->ready.load(std::memory_order_relaxed) && !g->start()) [[unlikely]] return nullptr;
+    if (need > g->room) [[unlikely]] return nullptr;
+    return g->reserve_exact(need);
+}
+inline void finish_fast(Recorder* g, Packet* hdr, Op op, size_t need) {
+    hdr->run = &fast_pod_sentinel;
+    hdr->next = reinterpret_cast<Packet*>(reinterpret_cast<uint8_t*>(hdr) + need);
+    hdr->op = op;
+    hdr->size = (uint32_t)need;
+    g->publish_bytes(need);
+}
+template <class T>
+inline bool try_fast_pod(Op op, const T& pod) {
+    static_assert(std::is_trivially_copyable_v<T> && alignof(T) <= alignof(Packet));
+    constexpr size_t need = (sizeof(Packet) + sizeof(T) + alignof(Packet) - 1) & ~(alignof(Packet) - 1);
+    Recorder* g = nullptr;
+    Packet* hdr = begin_fast(g, need);
+    if (!hdr) return false;
+    std::memcpy(static_cast<void*>(hdr + 1), &pod, sizeof(T));
+    finish_fast(g, hdr, op, need);
+    return true;
+}
+template <class Hdr, class Elem>
+inline bool try_fast_arr(Op op, const Hdr& hdr_val, const Elem* data, uint32_t n) {
+    static_assert(std::is_trivially_copyable_v<Hdr> && std::is_trivially_copyable_v<Elem>);
+    const size_t bytes = (data && n) ? (size_t)n * sizeof(Elem) : 0;
+    const size_t need = (sizeof(Packet) + sizeof(Hdr) + bytes + alignof(Packet) - 1) & ~(alignof(Packet) - 1);
+    Recorder* g = nullptr;
+    Packet* hdr = begin_fast(g, need);
+    if (!hdr) return false;
+    auto* h = reinterpret_cast<Hdr*>(hdr + 1);
+    *h = hdr_val;
+    if (bytes) std::memcpy(static_cast<void*>(h + 1), data, bytes);
+    finish_fast(g, hdr, op, need);
+    return true;
+}
+
+template <Op OP> struct OpTag {};
+inline bool fast_pack_v(OpTag<OP_vkCmdBindPipeline>, VkCommandBuffer cb, VkPipelineBindPoint bp, VkPipeline p) {
+    return try_fast_pod(OP_vkCmdBindPipeline, PodBindPipeline{cb, bp, p});
+}
+inline bool fast_pack_v(OpTag<OP_vkCmdDraw>, VkCommandBuffer cb, uint32_t a, uint32_t b, uint32_t c, uint32_t d) {
+    return try_fast_pod(OP_vkCmdDraw, PodCbU32x4{cb, a, b, c, d});
+}
+inline bool fast_pack_v(OpTag<OP_vkCmdDrawIndexed>, VkCommandBuffer cb, uint32_t a, uint32_t b, uint32_t c, int32_t d, uint32_t e) {
+    return try_fast_pod(OP_vkCmdDrawIndexed, PodDrawIndexed{cb, a, b, c, d, e});
+}
+inline bool fast_pack_v(OpTag<OP_vkCmdDrawMeshTasksEXT>, VkCommandBuffer cb, uint32_t x, uint32_t y, uint32_t z) {
+    return try_fast_pod(OP_vkCmdDrawMeshTasksEXT, PodCbU32x3{cb, x, y, z});
+}
+inline bool fast_pack_v(OpTag<OP_vkCmdBindIndexBuffer>, VkCommandBuffer cb, VkBuffer buf, VkDeviceSize off, VkIndexType it) {
+    return try_fast_pod(OP_vkCmdBindIndexBuffer, PodBindIndexBuffer{cb, buf, off, it});
+}
+inline bool fast_pack_v(OpTag<OP_vkCmdSetDepthTestEnable>, VkCommandBuffer cb, VkBool32 v) {
+    return try_fast_pod(OP_vkCmdSetDepthTestEnable, PodCbU32{cb, v});
+}
+inline bool fast_pack_v(OpTag<OP_vkCmdSetDepthWriteEnable>, VkCommandBuffer cb, VkBool32 v) {
+    return try_fast_pod(OP_vkCmdSetDepthWriteEnable, PodCbU32{cb, v});
+}
+inline bool fast_pack_v(OpTag<OP_vkCmdSetCullMode>, VkCommandBuffer cb, VkCullModeFlags v) {
+    return try_fast_pod(OP_vkCmdSetCullMode, PodCbU32{cb, v});
+}
+inline bool fast_pack_v(OpTag<OP_vkCmdSetFrontFace>, VkCommandBuffer cb, VkFrontFace v) {
+    return try_fast_pod(OP_vkCmdSetFrontFace, PodCbU32{cb, static_cast<uint32_t>(v)});
+}
+inline bool fast_pack_v(OpTag<OP_vkCmdSetPrimitiveTopology>, VkCommandBuffer cb, VkPrimitiveTopology v) {
+    return try_fast_pod(OP_vkCmdSetPrimitiveTopology, PodCbU32{cb, static_cast<uint32_t>(v)});
+}
+inline bool fast_pack_v(OpTag<OP_vkCmdSetPrimitiveRestartEnable>, VkCommandBuffer cb, VkBool32 v) {
+    return try_fast_pod(OP_vkCmdSetPrimitiveRestartEnable, PodCbU32{cb, v});
+}
+inline bool fast_pack_v(OpTag<OP_vkCmdSetStencilTestEnable>, VkCommandBuffer cb, VkBool32 v) {
+    return try_fast_pod(OP_vkCmdSetStencilTestEnable, PodCbU32{cb, v});
+}
+inline bool fast_pack_v(OpTag<OP_vkCmdSetStencilReference>, VkCommandBuffer cb, VkStencilFaceFlags f, uint32_t v) {
+    return try_fast_pod(OP_vkCmdSetStencilReference, PodCbU32x2{cb, f, v});
+}
+inline bool fast_pack_v(OpTag<OP_vkCmdSetDepthBias>, VkCommandBuffer cb, float a, float b, float c) {
+    return try_fast_pod(OP_vkCmdSetDepthBias, PodDepthBias{cb, a, b, c});
+}
+inline bool fast_pack_v(OpTag<OP_vkCmdSetDepthBiasEnable>, VkCommandBuffer cb, VkBool32 v) {
+    return try_fast_pod(OP_vkCmdSetDepthBiasEnable, PodCbU32{cb, v});
+}
+inline bool fast_pack_v(OpTag<OP_vkCmdSetDepthBoundsTestEnable>, VkCommandBuffer cb, VkBool32 v) {
+    return try_fast_pod(OP_vkCmdSetDepthBoundsTestEnable, PodCbU32{cb, v});
+}
+inline bool fast_pack_v(OpTag<OP_vkCmdSetRasterizerDiscardEnable>, VkCommandBuffer cb, VkBool32 v) {
+    return try_fast_pod(OP_vkCmdSetRasterizerDiscardEnable, PodCbU32{cb, v});
+}
+
 template <auto& F, auto& PK, class Sig = std::remove_cv_t<std::remove_reference_t<decltype(F)>>>
 struct Route;
 template <auto& F, auto& PK, class... P>
 struct Route<F, PK, void(VKAPI_PTR*)(P...)> {
     static void call(P... p) {
-        if (mode() == OFF) [[likely]]
+        if (mode() == OFF)
             return F(p...);
         PK(p...);
     }
@@ -1330,7 +1635,20 @@ template <auto& F, Op OP, class... P>
 struct Value<F, OP, void(VKAPI_PTR*)(P...)> {
     static_assert(((!std::is_pointer_v<P> || !std::is_const_v<std::remove_pointer_t<P>>) && ...),
                   "a call with a pointer to data needs a packer of its own");
+    static constexpr bool is_fast() {
+        return OP == OP_vkCmdBindPipeline || OP == OP_vkCmdDraw || OP == OP_vkCmdDrawIndexed ||
+               OP == OP_vkCmdDrawMeshTasksEXT || OP == OP_vkCmdBindIndexBuffer ||
+               OP == OP_vkCmdSetDepthTestEnable || OP == OP_vkCmdSetDepthWriteEnable ||
+               OP == OP_vkCmdSetCullMode || OP == OP_vkCmdSetFrontFace ||
+               OP == OP_vkCmdSetPrimitiveTopology || OP == OP_vkCmdSetPrimitiveRestartEnable ||
+               OP == OP_vkCmdSetStencilTestEnable || OP == OP_vkCmdSetStencilReference ||
+               OP == OP_vkCmdSetDepthBias || OP == OP_vkCmdSetDepthBiasEnable ||
+               OP == OP_vkCmdSetDepthBoundsTestEnable || OP == OP_vkCmdSetRasterizerDiscardEnable;
+    }
     RX_REC_PACKER static void pack(P... p) {
+        if constexpr (is_fast()) {
+            if (fast_pack_v(OpTag<OP>{}, p...)) return;
+        }
         Enc e;
         const auto call = [=] { F(p...); };
         e.emit(OP, call, call);
@@ -1478,6 +1796,25 @@ inline constexpr auto& rx_vkCmdBindDescriptorSets = Route<::vkx::vkCmdBindDescri
 
 RX_REC_PACKER void pk_vkCmdBindVertexBuffers2(VkCommandBuffer cb, uint32_t first, uint32_t n, const VkBuffer* buffers, const VkDeviceSize* offsets,
                                        const VkDeviceSize* sizes, const VkDeviceSize* strides) {
+    if (n <= 16) {
+        const uint8_t hb = buffers && n, ho = offsets && n, hs = sizes && n, hst = strides && n;
+        const size_t b_bytes = (size_t)n * sizeof(VkBuffer);
+        const size_t d_bytes = (size_t)n * sizeof(VkDeviceSize);
+        const size_t payload_bytes = (hb ? b_bytes : 0) + (size_t)(ho + hs + hst) * d_bytes;
+        const size_t need = (sizeof(Packet) + sizeof(PodBindVertexBuffers2) + payload_bytes + alignof(Packet) - 1) & ~(alignof(Packet) - 1);
+        Recorder* g = nullptr;
+        if (Packet* hdr = begin_fast(g, need)) {
+            auto* h = reinterpret_cast<PodBindVertexBuffers2*>(hdr + 1);
+            *h = {cb, first, n, hb, ho, hs, hst};
+            uint8_t* dst = reinterpret_cast<uint8_t*>(h + 1);
+            if (hb) std::memcpy(dst, buffers, b_bytes), dst += b_bytes;
+            if (ho) std::memcpy(dst, offsets, d_bytes), dst += d_bytes;
+            if (hs) std::memcpy(dst, sizes, d_bytes), dst += d_bytes;
+            if (hst) std::memcpy(dst, strides, d_bytes);
+            finish_fast(g, hdr, OP_vkCmdBindVertexBuffers2, need);
+            return;
+        }
+    }
     Enc e;
     const VkBuffer* b = e.dup(buffers, n);
     const VkDeviceSize* o = e.dup(offsets, n);
@@ -1490,6 +1827,9 @@ inline constexpr auto& rx_vkCmdBindVertexBuffers2 = Route<::vkx::vkCmdBindVertex
 
 RX_REC_PACKER void pk_vkCmdPushConstants(VkCommandBuffer cb, VkPipelineLayout layout, VkShaderStageFlags stages, uint32_t offset, uint32_t size,
                                   const void* values) {
+    if (size <= 256 && try_fast_arr(OP_vkCmdPushConstants, PodPushConstants{cb, layout, stages, offset, size, (uint8_t)(values && size)},
+                                    static_cast<const uint8_t*>(values), size))
+        return;
     Enc e;
     const void* v = e.dup_bytes(values, size);
     e.emit(OP_vkCmdPushConstants, [=] { ::vkx::vkCmdPushConstants(cb, layout, stages, offset, size, v); },
@@ -1537,6 +1877,44 @@ RX_REC_PACKER void pk_vkCmdPushDescriptorSetKHR(VkCommandBuffer cb, VkPipelineBi
 }
 inline constexpr auto& rx_vkCmdPushDescriptorSetKHR = Route<::vkx::vkCmdPushDescriptorSetKHR, pk_vkCmdPushDescriptorSetKHR>::call;
 
+inline thread_local size_t g_template_bytes = 0;
+
+RX_REC_PACKER void pk_vkCmdPushDescriptorSetWithTemplateKHR(VkCommandBuffer cb, VkDescriptorUpdateTemplate tpl,
+                                                            VkPipelineLayout layout, uint32_t set, const void* data) {
+    const size_t n = g_template_bytes;
+    g_template_bytes = 0;
+    if (!data || !n)
+        return fallback([&] { ::vkx::vkCmdPushDescriptorSetWithTemplateKHR(cb, tpl, layout, set, data); });
+    Enc e;
+    const void* c = e.dup_bytes(data, n);
+    e.emit(OP_vkCmdPushDescriptorSetWithTemplateKHR,
+           [=] { ::vkx::vkCmdPushDescriptorSetWithTemplateKHR(cb, tpl, layout, set, c); },
+           [&] { ::vkx::vkCmdPushDescriptorSetWithTemplateKHR(cb, tpl, layout, set, data); });
+}
+inline constexpr auto& rx_vkCmdPushDescriptorSetWithTemplateKHR = Route<::vkx::vkCmdPushDescriptorSetWithTemplateKHR, pk_vkCmdPushDescriptorSetWithTemplateKHR>::call;
+
+template <class Pack>
+RX_REC_PACKER void update_and_bind_descriptor_set(VkDevice dev, VkDescriptorSet set, VkDescriptorUpdateTemplate tpl,
+                                                   VkCommandBuffer cb, VkPipelineBindPoint bp, VkPipelineLayout layout,
+                                                   size_t data_bytes, const Pack& pack) {
+    Enc e;
+    uint8_t* dst = e.alloc<uint8_t>(data_bytes);
+    if (dst) pack(dst);
+    e.emit(OP_UPDATE_SET,
+           [=] {
+               ::vkx::vkUpdateDescriptorSetWithTemplate(dev, set, tpl, dst);
+               ::vkx::vkCmdBindDescriptorSets(cb, bp, layout, 0, 1, &set, 0, nullptr);
+           },
+           [&] {
+               uint8_t stack_buf[4096];
+               std::vector<uint8_t> heap_buf;
+               uint8_t* tmp = data_bytes <= sizeof(stack_buf) ? stack_buf : (heap_buf.resize(data_bytes), heap_buf.data());
+               pack(tmp);
+               ::vkx::vkUpdateDescriptorSetWithTemplate(dev, set, tpl, tmp);
+               ::vkx::vkCmdBindDescriptorSets(cb, bp, layout, 0, 1, &set, 0, nullptr);
+           });
+}
+
 RX_REC_PACKER void pk_vkCmdSetViewport(VkCommandBuffer cb, uint32_t first, uint32_t n, const VkViewport* v) {
     Enc e;
     const VkViewport* c = e.dup(v, n);
@@ -1552,6 +1930,8 @@ RX_REC_PACKER void pk_vkCmdSetScissor(VkCommandBuffer cb, uint32_t first, uint32
 inline constexpr auto& rx_vkCmdSetScissor = Route<::vkx::vkCmdSetScissor, pk_vkCmdSetScissor>::call;
 
 RX_REC_PACKER void pk_vkCmdSetViewportWithCount(VkCommandBuffer cb, uint32_t n, const VkViewport* v) {
+    if (n <= 16 && try_fast_arr(OP_vkCmdSetViewportWithCount, PodCountArray{cb, n, (uint8_t)(v && n)}, v, n))
+        return;
     Enc e;
     const VkViewport* c = e.dup(v, n);
     e.emit(OP_vkCmdSetViewportWithCount, [=] { ::vkx::vkCmdSetViewportWithCount(cb, n, c); },
@@ -1560,6 +1940,8 @@ RX_REC_PACKER void pk_vkCmdSetViewportWithCount(VkCommandBuffer cb, uint32_t n, 
 inline constexpr auto& rx_vkCmdSetViewportWithCount = Route<::vkx::vkCmdSetViewportWithCount, pk_vkCmdSetViewportWithCount>::call;
 
 RX_REC_PACKER void pk_vkCmdSetScissorWithCount(VkCommandBuffer cb, uint32_t n, const VkRect2D* r) {
+    if (n <= 16 && try_fast_arr(OP_vkCmdSetScissorWithCount, PodCountArray{cb, n, (uint8_t)(r && n)}, r, n))
+        return;
     Enc e;
     const VkRect2D* c = e.dup(r, n);
     e.emit(OP_vkCmdSetScissorWithCount, [=] { ::vkx::vkCmdSetScissorWithCount(cb, n, c); },
@@ -1568,6 +1950,8 @@ RX_REC_PACKER void pk_vkCmdSetScissorWithCount(VkCommandBuffer cb, uint32_t n, c
 inline constexpr auto& rx_vkCmdSetScissorWithCount = Route<::vkx::vkCmdSetScissorWithCount, pk_vkCmdSetScissorWithCount>::call;
 
 RX_REC_PACKER void pk_vkCmdSetBlendConstants(VkCommandBuffer cb, const float blend[4]) {
+    if (blend && try_fast_pod(OP_vkCmdSetBlendConstants, PodBlendConstants{cb, {blend[0], blend[1], blend[2], blend[3]}}))
+        return;
     Enc e;
     const float* c = e.dup(blend, 4);
     e.emit(OP_vkCmdSetBlendConstants, [=] { ::vkx::vkCmdSetBlendConstants(cb, c); }, [&] { ::vkx::vkCmdSetBlendConstants(cb, blend); });
@@ -1575,6 +1959,8 @@ RX_REC_PACKER void pk_vkCmdSetBlendConstants(VkCommandBuffer cb, const float ble
 inline constexpr auto& rx_vkCmdSetBlendConstants = Route<::vkx::vkCmdSetBlendConstants, pk_vkCmdSetBlendConstants>::call;
 
 RX_REC_PACKER void pk_vkCmdSetColorBlendEnableEXT(VkCommandBuffer cb, uint32_t first, uint32_t n, const VkBool32* en) {
+    if (n <= 8 && try_fast_arr(OP_vkCmdSetColorBlendEnableEXT, PodFirstCountArray{cb, first, n, (uint8_t)(en && n)}, en, n))
+        return;
     Enc e;
     const VkBool32* c = e.dup(en, n);
     e.emit(OP_vkCmdSetColorBlendEnableEXT, [=] { ::vkx::vkCmdSetColorBlendEnableEXT(cb, first, n, c); },
@@ -1591,6 +1977,8 @@ RX_REC_PACKER void pk_vkCmdSetColorBlendEquationEXT(VkCommandBuffer cb, uint32_t
 inline constexpr auto& rx_vkCmdSetColorBlendEquationEXT = Route<::vkx::vkCmdSetColorBlendEquationEXT, pk_vkCmdSetColorBlendEquationEXT>::call;
 
 RX_REC_PACKER void pk_vkCmdSetColorWriteMaskEXT(VkCommandBuffer cb, uint32_t first, uint32_t n, const VkColorComponentFlags* wm) {
+    if (n <= 8 && try_fast_arr(OP_vkCmdSetColorWriteMaskEXT, PodFirstCountArray{cb, first, n, (uint8_t)(wm && n)}, wm, n))
+        return;
     Enc e;
     const VkColorComponentFlags* c = e.dup(wm, n);
     e.emit(OP_vkCmdSetColorWriteMaskEXT, [=] { ::vkx::vkCmdSetColorWriteMaskEXT(cb, first, n, c); },

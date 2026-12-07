@@ -17,6 +17,7 @@
 #include <stdatomic.h>
 #include <stddef.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <time.h>
 
@@ -37,6 +38,8 @@ int scePadClose(int32_t handle);
 int scePadSetVibrationMode(int32_t handle, int32_t mode);
 int scePadSetVibration(int32_t handle, const void *vibration);
 int scePadSetLightBar(int32_t handle, const void *color);
+int scePadSetMotionSensorState(int32_t handle, bool enable);
+int scePadSetAngularVelocityDeadbandState(int32_t handle, bool enable);
 int sceAudioOutInit(void);
 int sceAudioOutOpen(int32_t user, int32_t type, int32_t index, uint32_t grain, uint32_t rate,
                     uint32_t format);
@@ -95,7 +98,14 @@ catchReturnFromMain(int status)
 struct pad_sample {
    uint32_t buttons;
    uint8_t left_x, left_y, right_x, right_y, l2, r2;
-   uint8_t reserved[66];
+   uint8_t analog_pad[2];
+   /* (Longshot Oberon, 2026-12-06) the motion sensors, while turned on (pad_player_motion_enable): the orientation as a
+    * quaternion, the acceleration in g and the angular velocity in rad/s, in the pad's own frame (the DualSense HID's,
+    * which SDL reports as it is on a PC) */
+   float orientation[4];
+   float accel[3];
+   float gyro[3];
+   uint8_t touch[24];
    int32_t connected;
    uint64_t timestamp_us;
    uint8_t extension[16];
@@ -105,6 +115,8 @@ struct pad_sample {
 _Static_assert(sizeof(struct pad_sample) == 120, "the console's pad samples are 120 bytes");
 _Static_assert(offsetof(struct pad_sample, connected) == 0x4c, "connection state sits at 0x4c");
 _Static_assert(offsetof(struct pad_sample, timestamp_us) == 0x50, "the timestamp sits at 0x50");
+_Static_assert(offsetof(struct pad_sample, accel) == 0x1c, "the acceleration sits at 0x1c");
+_Static_assert(offsetof(struct pad_sample, gyro) == 0x28, "the angular velocity sits at 0x28");
 
 /* The two-motor rumble, as PS5_vkQuake and ProsperoLight drive it (the other
  * mode is the DualSense's haptics). */
@@ -153,6 +165,8 @@ pad_rest(struct pad_player_state *state)
    state->user = state->handle = -1;
    state->last.left_x = state->last.left_y = state->last.right_x = state->last.right_y = 128;
 }
+
+static void motion_apply(int player);   /* (below, with the motion sensors) */
 
 static bool
 pad_player_open(int player, int32_t user, int attempts)
@@ -292,6 +306,8 @@ pad_poll(struct pad *pad)
             state->last = *s;
       }
    }
+   for (int player = 0; player < PAD_PLAYERS; player++)
+      motion_apply(player);   /* (a pad opened again: its sensors turned on again) */
    (void)pad_player(0, pad);
 }
 
@@ -347,6 +363,89 @@ pad_player_vibrate(int player, float large, float small)
    (void)scePadSetVibration(state->handle, motors);
 }
 
+bool
+pad_player_ids(int player, int32_t *user, int32_t *handle)
+{
+   const struct pad_player_state *state = pad_state(player);
+   if (state == NULL)
+      return false;
+   *user = state->user;
+   *handle = state->handle;
+   return true;
+}
+
+/* (Longshot Oberon, 2026-12-06) The DualSense's motion sensors for host/pad_sdl.c's motion aiming (the menu's Motion
+ * controls rows), as SDL gives a PC's: turned on for a player when asked, and again for a new handle (a pad opened
+ * again comes with its sensors off), with the pad's own deadband on the angular velocity off (SDL's are raw: pad_sdl.c
+ * learns the gyroscope's bias itself). HOS_PS5_MOTION=0: no motion sensors, the pad reads as lying still. */
+static bool motion_want[PAD_PLAYERS];
+static int32_t motion_handle[PAD_PLAYERS] = {-1, -1, -1, -1};
+
+static bool
+motion_allowed(void)
+{
+   static int allowed = -1;
+   if (allowed < 0) {
+      const char *e = getenv("HOS_PS5_MOTION");
+      allowed = !(e && e[0] == '0');
+      if (!allowed)
+         say("pad: motion sensors off (HOS_PS5_MOTION=0)");
+   }
+   return allowed != 0;
+}
+
+static void
+motion_apply(int player)
+{
+   const struct pad_player_state *state = pad_state(player);
+   if (state == NULL || !motion_want[player] || state->handle == motion_handle[player])
+      return;
+   const int on = scePadSetMotionSensorState(state->handle, true);
+   const int band = scePadSetAngularVelocityDeadbandState(state->handle, false);
+   motion_handle[player] = state->handle;
+   say("pad: player %d's motion sensors on: %d, the gyroscope's deadband off: %d (handle %d)", player, on, band,
+       (int)state->handle);
+}
+
+bool
+pad_player_motion_allowed(void)
+{
+   return motion_allowed();
+}
+
+void
+pad_player_motion_enable(int player, bool on)
+{
+   if (player < 0 || player >= PAD_PLAYERS || !motion_allowed())
+      return;
+   const struct pad_player_state *state = pad_state(player);
+   if (!on) {
+      if (motion_want[player] && state != NULL && motion_handle[player] == state->handle)
+         (void)scePadSetMotionSensorState(state->handle, false);
+      motion_want[player] = false;
+      motion_handle[player] = -1;
+      return;
+   }
+   motion_want[player] = true;
+   motion_apply(player);
+}
+
+bool
+pad_player_motion(int player, float accel_ms2[3], float gyro_rads[3])
+{
+   if (player < 0 || player >= PAD_PLAYERS || !motion_want[player])
+      return false;
+   const struct pad_player_state *state = pad_state(player);
+   if (state == NULL || !state->connected || motion_handle[player] != state->handle)
+      return false;
+   for (int i = 0; i < 3; i++) {
+      const float a = state->last.accel[i], g = state->last.gyro[i];
+      accel_ms2[i] = a == a ? a * 9.80665f : 0.0f;   /* (g to m/s^2, as SDL's; NaN read as 0) */
+      gyro_rads[i] = g == g ? g : 0.0f;
+   }
+   return true;
+}
+
 void
 pad_vibrate(float large, float small)
 {
@@ -375,6 +474,7 @@ pad_light_bar(uint8_t r, uint8_t g, uint8_t b)
 #define AUDIO_ALREADY_INITIALISED ((int)0x8026000e)
 
 static int32_t audio_port = -1;
+static int audio_channels_open; /* 2 or 8 while the port is open */
 static pthread_t audio_thread;
 static atomic_bool audio_running;
 static audio_fill_fn audio_fill;
@@ -384,7 +484,7 @@ static void *
 audio_main(void *unused)
 {
    (void)unused;
-   static int16_t grain[AUDIO_GRAIN * 2] __attribute__((aligned(64)));
+   static int16_t grain[AUDIO_GRAIN * 8] __attribute__((aligned(64))); /* (room for the 8-channel port) */
    unsigned errors = 0;
    while (atomic_load(&audio_running)) {
       audio_fill(grain, AUDIO_GRAIN, audio_user);
@@ -400,22 +500,52 @@ audio_main(void *unused)
    return NULL;
 }
 
+/* sceAudioOutOpen's formats: 16-bit stereo, and 16-bit 8-channel (the order the console's 5.1 takes: FL FR FC LFE, then
+ * the surround pair; the last pair stays silent for 5.1). (Longshot Oberon) */
+#define AUDIO_S16_STEREO 1
+#define AUDIO_S16_8CH 2
+
 bool
 audio_start(audio_fill_fn fill, void *user)
 {
+   return audio_start_channels(fill, user, 2) != 0;
+}
+
+int
+audio_port_channels(void)
+{
+   return audio_port >= 0 ? audio_channels_open : 0;
+}
+
+int
+audio_start_channels(audio_fill_fn fill, void *user, int channels)
+{
    if (audio_port >= 0 || fill == NULL)
-      return false;
+      return 0;
    const int init = sceAudioOutInit();
    if (init < 0 && init != AUDIO_ALREADY_INITIALISED) {
       say("audio: sceAudioOutInit 0x%08x", (unsigned)init);
-      return false;
+      return 0;
    }
-   /* The system user's main port: 256 frames, 48 kHz, 16-bit stereo. */
-   audio_port = sceAudioOutOpen(0xff, 0, 0, AUDIO_GRAIN, 48000, 1);
+   /* The system user's main port: 256 frames, 48 kHz, 16-bit, 8 channels when asked and taken, else stereo. */
+   audio_channels_open = 2;
+   if (channels > 2) {
+      audio_port = sceAudioOutOpen(0xff, 0, 0, AUDIO_GRAIN, 48000, AUDIO_S16_8CH);
+      if (audio_port >= 0)
+         audio_channels_open = 8;
+      else {
+         static bool said; /* (nn_audio opens its output again now and then: said once) */
+         if (!said)
+            say("audio: the 8-channel port was refused (0x%08x): stereo", (unsigned)audio_port);
+         said = true;
+      }
+   }
+   if (audio_channels_open == 2)
+      audio_port = sceAudioOutOpen(0xff, 0, 0, AUDIO_GRAIN, 48000, AUDIO_S16_STEREO);
    if (audio_port < 0) {
       say("audio: sceAudioOutOpen 0x%08x", (unsigned)audio_port);
       audio_port = -1;
-      return false;
+      return 0;
    }
    audio_fill = fill;
    audio_user = user;
@@ -425,10 +555,10 @@ audio_start(audio_fill_fn fill, void *user)
       atomic_store(&audio_running, false);
       (void)sceAudioOutClose(audio_port);
       audio_port = -1;
-      return false;
+      return 0;
    }
-   say("audio: 48 kHz stereo on port %d", (int)audio_port);
-   return true;
+   say("audio: 48 kHz %s on port %d", audio_channels_open == 8 ? "5.1 (8-channel port)" : "stereo", (int)audio_port);
+   return audio_channels_open;
 }
 
 void

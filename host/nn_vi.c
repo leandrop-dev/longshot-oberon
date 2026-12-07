@@ -170,7 +170,11 @@ static void fps_refresh(void) {
         read = 1;
         const char *e = getenv("HOS_FPS_MAX");
         env = e ? fps_of(atoi(e)) : 0;
+#ifdef __PROSPERO__
+        start = hos_ini_option("frame_rate_cap", -1);
+#else
         start = hos_ini_option("frame_rate_cap", 0);
+#endif
         movie_pace = !(getenv("HOS_MOVIE_PACE") && !atoi(getenv("HOS_MOVIE_PACE")));   /* (0: the movie pacing off) */
     }
     const int i = env ? 0 : rx_option(HOS_OPT_FPS_CAP, start);
@@ -184,10 +188,8 @@ static void fps_refresh(void) {
        left alone - the player asked for its own pacing. Measured on a Deck OLED at cap 240: intro skips 1,055 -> 567
        of 5,947, the title's looped movies 4-86 of 1,800, game clock 0.998-1.005; middle caps measured worse than both
        ends (cap 73 skipped 1,216, later movies 465/275), so jump straight to 240 rather than nudge past 60) */
-    /* (2026-11-23, HOS_PERF_30: its 30 lets a movie play at its own rate too, as the console's 60 does) */
-    static int perf30 = -1;
-    if (perf30 < 0) perf30 = getenv("HOS_PERF_30") && atoi(getenv("HOS_PERF_30")) != 0;
-    const int movie_row = row == 60 || (perf30 && row == 30);
+    /* (2026-11-23, HOS_PERF_30 / live 30 fps menu lock: 30 lets a movie play at its own rate too, as the console's 60 does) */
+    const int movie_row = row == 60 || row == 30;
     if (movie_pace && movie_row) {
         const uint64_t seen = __atomic_load_n(&movie_seen_at, __ATOMIC_RELAXED);
         if (seen && hos_now_ns() - (int64_t)seen < MOVIE_STALE_NS) v = FPS_MOVIE;
@@ -203,8 +205,15 @@ static void fps_refresh(void) {
         if (menu60) hos_log("vi: the game's pause and panel menus at 60 while the 30 cap holds (MU1, HOS_MENU_60)");
     }
     if (menu60 && row == 30 && v == 30) {
-        int hos_oot_menu_open(void);
-        if (hos_oot_menu_open()) v = 60;
+        static int qmode = -1;
+        if (qmode < 0) {
+            const char *e = getenv("RX_VK_FG_QUICK_MENU");
+            qmode = (e && *e) ? atoi(e) : 2;
+            if (qmode == 1) hos_log("vi: L1/R1 quick menus kept at 30+FG; pause/panel menus stay at 60 (G8, RX_VK_FG_QUICK_MENU=1)");
+        }
+        int hos_oot_menu_pages(void);
+        int hos_oot_pause_pages(void);
+        if (qmode == 1 ? hos_oot_pause_pages() : hos_oot_menu_pages()) v = 60;
     }
     const int was = fps_now;
     if (v == was) return;

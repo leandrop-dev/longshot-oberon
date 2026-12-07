@@ -954,7 +954,7 @@ void wgsl_text_stats(size_t* n, uint64_t* bytes) {
 }
 
 // ---- the native NVN layer: programs from NVN shader packages ----
-// (mkw-recomp: NVN2, the Switch 2's) A stage of an NVN2 program is a control section (CPU memory, 0xd8 bytes: magic
+// (mkw-recomp: NVN2, the NS2's) A stage of an NVN2 program is a control section (CPU memory, 0xd8 bytes: magic
 // 0x98761234 and version 0xc9 at +0, the code length at +0x38, the c1 constants' offset in the code area at +0x40 and
 // the area's end at +0x44, the register count at +0x4c, the NVN stage as a 16-bit value at +0x56, a compute stage's
 // workgroup size at +0x58) and a code area (GPU memory): the Ampere program (a graphics stage: its 128-byte header and

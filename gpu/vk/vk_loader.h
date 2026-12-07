@@ -145,7 +145,9 @@
 
 // textures, pipelines and the rest of the replay (extension functions are null when the device lacks them)
 #define VKX_DEVICE3(X) \
-    X(vkCmdDrawMeshTasksIndirectCountEXT) X(vkCmdPushDescriptorSetKHR) X(vkCreateBufferView) X(vkDestroyBufferView) \
+    X(vkCmdDrawMeshTasksIndirectCountEXT) X(vkCmdPushDescriptorSetKHR) X(vkCmdPushDescriptorSetWithTemplateKHR) \
+    X(vkCreateDescriptorUpdateTemplate) X(vkDestroyDescriptorUpdateTemplate) X(vkUpdateDescriptorSetWithTemplate) \
+    X(vkCreateBufferView) X(vkDestroyBufferView) \
     X(vkDestroySampler) X(vkDestroyDescriptorSetLayout) X(vkDestroyPipelineLayout) X(vkDestroyDescriptorPool) \
     X(vkCreatePipelineCache) X(vkDestroyPipelineCache) X(vkGetPipelineCacheData) X(vkMergePipelineCaches) X(vkCmdFillBuffer) \
     X(vkCmdPipelineBarrier) X(vkCmdWriteTimestamp) X(vkUnmapMemory) /* (PS5_MihawkGen's generator: vk_framegen.cpp) */ \

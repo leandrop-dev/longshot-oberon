@@ -20,7 +20,7 @@ import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TITLE_ID = "PPSA93339"
-VERSION = "3.0.1"
+VERSION = "3.1.0"
 EXEFS_SHA256 = {
     "main": "2591fb99008d0814f8056c3f36b36790048ed857ff0ae2bb3a4c1e37b960a4de",
     "main.npdm": "94c154d83cbaca00d092958cc2b3a0494d7308fe49de8cb33ece7e9e67303ea7",
@@ -152,7 +152,7 @@ def main():
     env["PATH"] = llvm + os.pathsep + os.path.dirname(python) + os.pathsep + env.get("PATH", "")
     env.update(PS5_CLANG=os.path.join(llvm, "clang" + exe), LLVM_CONFIG=os.path.join(llvm, "llvm-config" + exe),
                PS5_PAYLOAD_SDK=os.path.join(deps, "ps5-payload-sdk"), PS5_VULKAN=os.path.join(deps, "PS5_Vulkan"),
-               PS5_MIHAWKGEN=os.path.join(deps, "PS5_MihawkGen"), PS5_DEPS=deps, LONGSHOT_VERSION="oberon-" + VERSION,
+               PS5_DEPS=deps, LONGSHOT_VERSION="oberon-" + VERSION,
                PS5_NATIVE_TOOL=os.path.join(tools, "bin", "ps5-native-tool" + exe), PYTHONUTF8="1")
     for k in ("PYTHONPATH", "PYTHONHOME"):
         env.pop(k, None)
@@ -303,14 +303,14 @@ def main():
             note("no shipped pipeline list (see work/logs/pipeline_states.log): pipelines are built when first drawn")
     rmtree(os.path.join(title, "prompts"))
     rmtree(os.path.join(title, "mods"))
+    rmtree(os.path.join(title, "framegen"))
     if os.path.isdir(os.path.join(assets, "prompts")):
         shutil.copytree(os.path.join(assets, "prompts"), os.path.join(title, "prompts"))
     else:
         note("no button prompts (see work/logs/prompts.log): the game shows the Switch's")
     shutil.copytree(os.path.join(ROOT, "title", "mods"), os.path.join(title, "mods"))
     for f in ("longshot_options.ini", "longshot_env.txt"):
-        if not os.path.exists(os.path.join(title, f)):
-            shutil.copyfile(os.path.join(ROOT, "title", f), os.path.join(title, f))
+        shutil.copyfile(os.path.join(ROOT, "title", f), os.path.join(title, f))
     if a.out:
         out = os.path.join(os.path.abspath(a.out), TITLE_ID)
         rmtree(out)

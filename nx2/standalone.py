@@ -21,7 +21,7 @@ import toolchain
 
 HOST = os.path.join(kit.HERE, "..", "host")
 
-# a64-kit's list (TOTK), plus the Switch 2 SDK's service namespaces MKW imports (imports.py)
+# a64-kit's list (TOTK), plus the NS2 SDK's service namespaces MKW imports (imports.py)
 OS_NAMESPACES = {"audio", "hid", "oe", "prepo", "nfp", "time", "account", "vi", "swkbd", "pl", "err", "codec", "diag",
                  "detail", "settings", "ns", "applet", "album", "friends", "nifm", "ssl", "socket", "ec", "bcat",
                  "web", "ldn", "irsensor", "aoc", "olsc", "pctl", "apm", "ro",
@@ -58,7 +58,7 @@ def nested_name(sym):
 def os_facing(sym):
     """A free function of an OS-facing namespace: nn::<OS namespace>::f (class members and data stay lifted)"""
     parts = nested_name(sym)
-    # (the Switch 2 SDK keeps many service calls a level down: nn::camera::sdk::CreateCameraContext)
+    # (the NS2 SDK keeps many service calls a level down: nn::camera::sdk::CreateCameraContext)
     return bool(parts) and parts[0] == "nn" and parts[1:2] and parts[1] in OS_NAMESPACES and (
         len(parts) == 3 or (len(parts) == 4 and parts[2] == "sdk"))
 
@@ -74,7 +74,7 @@ def nvn_exports(modules):
 
 
 def nvn_proc_name(sym):
-    """The NVN proc a symbol is: a C name (nvnFoo), or a C++ one (_Z<len>nvnFoo<args>: the Switch 2 driver exports
+    """The NVN proc a symbol is: a C name (nvnFoo), or a C++ one (_Z<len>nvnFoo<args>: the NS2 driver exports
     some, nvnNativeImageInitialize among them); None for anything else"""
     if sym.startswith("nvn"):
         return sym

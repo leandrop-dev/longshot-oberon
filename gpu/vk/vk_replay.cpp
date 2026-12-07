@@ -68,6 +68,7 @@ extern "C" volatile int hos_dump_pad_presses;   // (DP1: host/nn_hid.c, the L1 +
 
 namespace mkwvk {
 extern "C" int hos_oot_menu_open(void);   // (OCM1: host/oot_menu.c, pause/panel/quick menus)
+extern "C" int hos_oot_menu_pages(void);  // (OCM1+MC1: pause/panel/quick menus and chained Load/Save/Autosave pages)
 extern "C" int hos_oot_hud_gone(void);    // (OCM1: host/oot_menu.c, gameplay HUD absent: ocarina/song/menus/overlays)
 extern std::atomic<int64_t> world_drawn_at;   // (OCM1: vk_draw.cpp)
 extern std::atomic<int64_t> wheel_drawn_at;   // (OCM1: vk_draw.cpp)
@@ -468,6 +469,7 @@ struct Recording {
     bool submitted = false;
     uint64_t batch = 0;   // (RX_VK_BATCH: the batch it went out in, waited for on batch_tl; 0: its own fence)
     uint64_t part = 0;    // (its number among the recordings begun: the pages it writes back are noted with it, part_rec)
+    uint64_t fg_tail = 0; // (AC1: frame generation's tail recorded with its head here, on fgac_tl: its constants are in this slot's stream)
 };
 // (24: the event waits cut a frame's command buffers into pieces, each with recordings of its own, and with 16 the
 // replay waited ~1.5 ms a frame for a slot the GPU still had)
@@ -580,7 +582,8 @@ bool batch_on() {
 /// submission: extra_cb after the held command buffers, extra_wait waited for and extra_signal signalled by the whole batch,
 /// fence (when not VK_NULL_HANDLE) signalled at its end. Without them, queue_flush_locked as before. dev.present_mu held
 void queue_flush_locked_ex(const VkCommandBufferSubmitInfo* extra_cb, const VkSemaphoreSubmitInfo* extra_wait,
-                           const VkSemaphoreSubmitInfo* extra_signal, VkFence fence) {
+                           const VkSemaphoreSubmitInfo* extra_signal, VkFence fence,
+                           const VkSemaphoreSubmitInfo* extra_wait2 = nullptr) {   // (AC1: the made frame's tail, seen done already)
     if (pend.cbs.empty()) return;
     VkSemaphoreSubmitInfo sig[4]{{VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO}, {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO},
                                  {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO}, {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO}};
@@ -605,10 +608,12 @@ void queue_flush_locked_ex(const VkCommandBufferSubmitInfo* extra_cb, const VkSe
     PROF(PROF_QSUBMIT);
     si.pNext = reflex_submit_id(nullptr, pend.reflex);   // (NVIDIA Reflex: the game frame of the batch's first command buffer)
     // (longshot: after the sparse mirrors' binds, RX_VK_MIRROR_SPARSE; 2026-11-23: and the present's image acquired)
-    VkSemaphoreSubmitInfo waits[2]{{VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO}, {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO}};
+    VkSemaphoreSubmitInfo waits[3]{{VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO}, {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO},
+                                   {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO}};
     uint32_t nw = 0;
     if (memory_sparse_wait(&waits[nw])) nw++;
     if (extra_wait) waits[nw++] = *extra_wait;
+    if (extra_wait2) waits[nw++] = *extra_wait2;
     if (nw) si.waitSemaphoreInfoCount = nw, si.pWaitSemaphoreInfos = waits;
     args_hold_handover();   // (2026-11-21, RX_VK_ARGS_HOLD: a held draw's arguments, briefly)
     const VkResult res = vkQueueSubmit2(dev.queue, 1, &si, fence);
@@ -1018,6 +1023,29 @@ void occ_collect() {
             occ_freeing.pop_front();
         }
     }
+    // (2026-12-07, OCM1_ALWAYS_ARM) Refresh the menu-exit occlusion grace BEFORE the early returns on occ_pending.empty() / !ready.
+    // While sitting in the Start/Pause menu (no 3D world draws -> occ_pending empty), returning early let occ_hold_until_ns expire
+    // inside the menu; then with G8's fast 50 ms menu close, the first post-exit occlusion queries returned sum==0 with menu_hold==false
+    // and unloaded/culled the world on Start menu exit.
+    static const bool menu_guard_on = !getenv("RX_VK_OCC_MENU_GUARD") || atoi(getenv("RX_VK_OCC_MENU_GUARD")) != 0;
+    static const int64_t menu_hold_ns = [] {
+        const char* e = getenv("RX_VK_OCC_MENU_HOLD_MS");
+        const int64_t ms = e && *e ? std::clamp<int64_t>(atoll(e), 0, 10000) : 1500;
+        return ms * 1000000LL;
+    }();
+    static int64_t occ_hold_until_ns = 0;
+    bool menu_hold = false;
+    if (menu_guard_on) {
+        const int64_t now_ns_occ = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                       std::chrono::steady_clock::now().time_since_epoch()).count();
+        const int64_t w_at = world_drawn_at.load(std::memory_order_relaxed);
+        const int64_t wh_at = wheel_drawn_at.load(std::memory_order_relaxed);
+        const bool no_world = w_at == 0 || presents_now - w_at > 2;
+        const bool wheel_up = wh_at != 0 && presents_now - wh_at <= 30;
+        const bool active = hos_oot_menu_pages() != 0 || hos_oot_hud_gone() != 0 || no_world || wheel_up;
+        if (active) occ_hold_until_ns = now_ns_occ + menu_hold_ns;
+        menu_hold = active || now_ns_occ < occ_hold_until_ns;
+    }
     if (occ_pending.empty()) return;
     const auto t0 = std::chrono::steady_clock::now();
     const uint64_t done = completed();
@@ -1076,25 +1104,6 @@ void occ_collect() {
     }
     end = occ_pending[ready - 1].first + occ_pending[ready - 1].n;
     uint64_t latest = 0;   // (the last submission these queries went out in)
-    static const bool menu_guard_on = !getenv("RX_VK_OCC_MENU_GUARD") || atoi(getenv("RX_VK_OCC_MENU_GUARD")) != 0;
-    static const int64_t menu_hold_ns = [] {
-        const char* e = getenv("RX_VK_OCC_MENU_HOLD_MS");
-        const int64_t ms = e && *e ? std::clamp<int64_t>(atoll(e), 0, 10000) : 1500;
-        return ms * 1000000LL;
-    }();
-    static int64_t occ_hold_until_ns = 0;
-    bool menu_hold = false;
-    if (menu_guard_on) {
-        const int64_t now_ns_occ = std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                       std::chrono::steady_clock::now().time_since_epoch()).count();
-        const int64_t w_at = world_drawn_at.load(std::memory_order_relaxed);
-        const int64_t wh_at = wheel_drawn_at.load(std::memory_order_relaxed);
-        const bool no_world = w_at == 0 || presents_now - w_at > 2;
-        const bool wheel_up = wh_at != 0 && presents_now - wh_at <= 30;
-        const bool active = hos_oot_menu_open() != 0 || hos_oot_hud_gone() != 0 || no_world || wheel_up;
-        if (active) occ_hold_until_ns = now_ns_occ + menu_hold_ns;
-        menu_hold = active || now_ns_occ < occ_hold_until_ns;
-    }
     for (size_t r = 0; r < ready; r++) {
         const OccReport& o = occ_pending.front();
         latest = std::max(latest, o.value);
@@ -1213,11 +1222,287 @@ void occ_take(NvnState& s, DrawArgs& da, bool dry) {
     }
 }
 
+} // namespace
+// ---- (2026-12-07, AC1) Frame generation on the async compute queue: RX_VK_FG_ASYNC=1, off by default. framegen_record records
+// its head on the graphics queue as before (its recording g below: the game's frame copied, the HUD-less frame and the HUD's layer
+// made, images only frame generation's own from there on), then fg_async_tail_begin gives it a command buffer of the compute
+// family's queue for the rest (AMD FSR 3.1's interpolation, the HUD's tracking and composite, the set's copies). The head's submit is
+// sent and the tail submitted on the compute queue waiting for it on the recordings' timeline (the head is submitted first: no wait
+// before its signal is submitted), and it signals fg_tl, frame generation's own timeline. The next game frame's work on the
+// graphics queue then runs beside it instead of after it. What keeps the two apart:
+//   - the next head waits on the CPU until the tail before it is done (fg_async_wait_before_head): the heads write the images the
+//     tail before read (the frame pair, the HUD-less pair, the layer). The tail is ~5 ms, a game frame ~33: met at once in play;
+//   - the scene's depth and motion for FSR are made in the next frame's scene: two of each, a frame each (vk_fsr3_inputs.cpp);
+//   - the head's recording slot (its stream holds the tail's constants) is reused only once the tail is done (begin_recording);
+//   - the pacing thread waits for a set's tail on the CPU before its copies to the screen, and each copy waits for it on the GPU
+//     too (present_image), so the graphics queue never waits for the compute one.
+// Not with the measuring mode's held-back frame, the scene inputs shared with the temporal chain, LSFG, PS5_MihawkGen or DLSS-G: those
+// frames stay on the graphics queue. A failed submit turns it off for the run. The images frame generation shares are CONCURRENT
+// (fg_async_share). The tail's GPU time is measured with two timestamps a tail, logged every 600 tails ----
+bool fg_async_env() {
+    static const bool on = [] {
+        const char* e = getenv("RX_VK_FG_ASYNC");
+        return e && *e && !env_value_off(e) && atoi(e) != 0;
+    }();
+    return on;
+}
+namespace {
+std::atomic<bool> fgac_broken{false};
+VkSemaphore fgac_tl = VK_NULL_HANDLE;   // (frame generation's own timeline: each tail signals the next value)
+std::atomic<uint64_t> fgac_sent{0};     // (the last value submitted)
+constexpr int kFgacSlots = 3;
+struct FgacSlot {
+    VkCommandPool pool = VK_NULL_HANDLE;
+    VkCommandBuffer cmd = VK_NULL_HANDLE;
+    uint64_t value = 0;   // (its last tail's value on fgac_tl)
+    bool timed = false;   // (its two timestamps written)
+};
+FgacSlot fgac_slots[kFgacSlots];
+int fgac_next = 0;
+FgacSlot* fgac_open = nullptr;   // (the tail being recorded; replay_mu)
+VkQueryPool fgac_queries = VK_NULL_HANDLE;
+thread_local bool fgac_recording = false;
+thread_local bool fgac_allowed = false;   // (the fg_after path's framegen_record, whose recording is submitted below it: the only one)
+struct {
+    int64_t tails = 0, gpu_ns = 0, gpu_n = 0, head_wait_ns = 0, head_waits = 0, slot_wait_ns = 0;
+    std::atomic<int64_t> lag_ns{0}, forced{0};   // (fgac_main's: the head's submit to the tail's, and the batches it sent itself)
+} fgac_st;
+void fgac_fail(const char* why) {
+    if (!fgac_broken.exchange(true)) logf("vk: frame generation on the compute queue: %s; on the graphics queue from now on (AC1)", why);
+}
+bool fgac_init() {
+    if (fgac_tl) return true;
+    VkSemaphoreTypeCreateInfo ti{VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO};
+    ti.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
+    VkSemaphoreCreateInfo si{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+    si.pNext = &ti;
+    if (vkCreateSemaphore(dev.device, &si, nullptr, &fgac_tl) != VK_SUCCESS) return fgac_tl = VK_NULL_HANDLE, fgac_fail("no timeline"), false;
+    for (FgacSlot& sl : fgac_slots) {
+        VkCommandPoolCreateInfo pi{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+        pi.queueFamilyIndex = dev.present_family;
+        pi.flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT;
+        if (vkCreateCommandPool(dev.device, &pi, nullptr, &sl.pool) != VK_SUCCESS) return sl.pool = VK_NULL_HANDLE, fgac_fail("no command pool"), false;
+        VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+        ai.commandPool = sl.pool, ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, ai.commandBufferCount = 1;
+        if (vkAllocateCommandBuffers(dev.device, &ai, &sl.cmd) != VK_SUCCESS) return sl.cmd = VK_NULL_HANDLE, fgac_fail("no command buffer"), false;
+    }
+    if (dev.props.limits.timestampComputeAndGraphics) {
+        VkQueryPoolCreateInfo qi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+        qi.queryType = VK_QUERY_TYPE_TIMESTAMP, qi.queryCount = 2 * kFgacSlots;
+        if (vkCreateQueryPool(dev.device, &qi, nullptr, &fgac_queries) != VK_SUCCESS) fgac_queries = VK_NULL_HANDLE;
+    }
+    logf("vk: frame generation on the compute queue (AC1, RX_VK_FG_ASYNC=1): family %u beside the graphics family %u; its GPU time "
+         "%s", dev.present_family, dev.queue_family, fgac_queries ? "measured" : "not measured (no timestamps on that queue)");
+    return true;
+}
+/// fgac_tl reached v on the CPU (the driver's wait, not the recorder's: nothing recorded signals it)
+bool fgac_host_wait(uint64_t v, uint64_t timeout_ns) {
+    if (!fgac_tl || !v) return true;
+    uint64_t reached = 0;
+    if ((::vkx::vkGetSemaphoreCounterValue)(dev.device, fgac_tl, &reached) == VK_SUCCESS && reached >= v) return true;
+    if (!timeout_ns) return false;
+    VkSemaphoreWaitInfo wi{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO};
+    wi.semaphoreCount = 1, wi.pSemaphores = &fgac_tl, wi.pValues = &v;
+    const VkResult r = (::vkx::vkWaitSemaphores)(dev.device, &wi, timeout_ns);
+    if (r == VK_ERROR_DEVICE_LOST) device_lost();
+    return r == VK_SUCCESS;
+}
+/// (the fg_after path, before the head's recording) The tail before is done: the head writes what it read
+void fg_async_wait_before_head() {
+    const uint64_t v = fgac_sent.load(std::memory_order_acquire);
+    if (!v) return;
+    const auto t0 = std::chrono::steady_clock::now();
+    // (2026-12-07, AC1_DEADLOCK_FIX) 1500 ms (was 500): heavy area loads (e.g. Graveyard ASTC decode bursts) can hold dev.queue >500 ms
+    if (!fgac_host_wait(v, 1500000000ull)) fgac_fail("a tail not done in 1500 ms");
+    const int64_t ns = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
+    fgac_st.head_wait_ns += ns, fgac_st.head_waits += ns > 100000;
+}
+// (AC1b, 215.log: the tail's end, the head's batch sent at once and the compute submit made on the replay thread held its present
+// at 5.5 ms a frame (1.3 before): the end waited for the recorder, and on the console a submit behind running GPU work waits in
+// sceAgcDriverSubmitDcb for it (present_merge_on). Now the tail's end is the recorder's, in the ring after its packets, and its
+// submit a thread's of its own (fgac_main), made once the head's batch has gone out as it goes anyway (an idle GPU's flush, the
+// next submits, the present's merge), sent by that thread only after FGAC_FLUSH_MS (4) without it)
+struct FgacJob {
+    FgacSlot* sl;
+    Recording* g;
+    uint64_t seq, value;
+};
+std::mutex fgac_mu;
+std::condition_variable fgac_cv;
+std::deque<FgacJob> fgac_jobs;
+bool fgac_thread_on = false;
+void fgac_unblock(uint64_t v) {   // (a tail that cannot be submitted: its value signalled from here, so no wait for it hangs)
+    VkSemaphoreSubmitInfo signal{VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO};   // (an empty submit that signals it)
+    signal.semaphore = fgac_tl, signal.value = v, signal.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+    VkSubmitInfo2 si{VK_STRUCTURE_TYPE_SUBMIT_INFO_2};
+    si.signalSemaphoreInfoCount = 1, si.pSignalSemaphoreInfos = &signal;
+    std::lock_guard pq(dev.present_queue_mu);
+    (::vkx::vkQueueSubmit2)(dev.present_queue, 1, &si, VK_NULL_HANDLE);
+}
+void fgac_submit_job(const FgacJob& j) {
+    // (the head's submit made: by the recorder with the hand-off by part, else already)
+    const auto t0 = std::chrono::steady_clock::now();
+    const auto elapsed_ms = [&] {
+        return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    };
+    while (rec::parts_wanted() && rec_seq_sent.load(std::memory_order_acquire) < j.seq) {
+        if (elapsed_ms() > 1500) return fgac_fail("the head's submit not made in 1500 ms"), fgac_unblock(j.value);
+        std::this_thread::sleep_for(std::chrono::microseconds(50));
+    }
+    // (and its batch gone out to the GPU: waited for as it goes by itself, then sent from here)
+    static const double flush_ms = getenv("RX_VK_FGAC_FLUSH_MS") ? std::max(0.0, atof(getenv("RX_VK_FGAC_FLUSH_MS"))) : 4.0;
+    const uint64_t b = j.g->batch;
+    bool forced = false;
+    while (b && batch_sent.load(std::memory_order_relaxed) < b) {
+        if (elapsed_ms() > flush_ms) {
+            std::lock_guard lk(dev.present_mu);
+            if (batch_flushed < b) flush_reason = FR_WAIT, queue_flush_locked();
+            forced = true;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::microseconds(50));
+    }
+    fgac_st.forced += forced;
+    fgac_st.lag_ns += (int64_t)(elapsed_ms() * 1e6);
+    VkSemaphoreSubmitInfo wait{VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO};
+    wait.semaphore = rec_timeline, wait.value = j.seq, wait.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+    VkSemaphoreSubmitInfo signal{VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO};
+    signal.semaphore = fgac_tl, signal.value = j.value, signal.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+    VkCommandBufferSubmitInfo cb{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO};
+    cb.commandBuffer = j.sl->cmd;
+    VkSubmitInfo2 si{VK_STRUCTURE_TYPE_SUBMIT_INFO_2};
+    si.waitSemaphoreInfoCount = 1, si.pWaitSemaphoreInfos = &wait;
+    si.commandBufferInfoCount = 1, si.pCommandBufferInfos = &cb;
+    si.signalSemaphoreInfoCount = 1, si.pSignalSemaphoreInfos = &signal;
+    VkResult r;
+    {
+        std::lock_guard pq(dev.present_queue_mu);
+        r = (::vkx::vkQueueSubmit2)(dev.present_queue, 1, &si, VK_NULL_HANDLE);
+    }
+    if (r == VK_ERROR_DEVICE_LOST) device_lost();
+    if (r != VK_SUCCESS) {
+        static char why[64];
+        snprintf(why, sizeof why, "its submit failed (VkResult %d)", (int)r);
+        fgac_fail(why), fgac_unblock(j.value);
+    }
+}
+void fgac_main() {
+    SetThreadDescription(GetCurrentThread(), L"mkw_vk fg submit");
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+    rec::Settled settled;   // (its calls are its own: no command buffer of the ring's)
+    for (;;) {
+        FgacJob j;
+        {
+            std::unique_lock lk(fgac_mu);
+            fgac_cv.wait(lk, [] { return !fgac_jobs.empty(); });
+            j = fgac_jobs.front();
+            fgac_jobs.pop_front();
+        }
+        fgac_submit_job(j);
+    }
+}
+void fgac_post(const FgacJob& j) {
+    std::lock_guard lk(fgac_mu);
+    fgac_jobs.push_back(j);
+    fgac_cv.notify_one();
+}
+/// (the recorder's, after the tail's packets; or the replay thread's without the hand-off by part) Its end, then to fgac_main
+void fgac_end_and_post(FgacSlot* sl, Recording* g, uint64_t seq, uint64_t v) {
+    if ((::vkx::vkEndCommandBuffer)(sl->cmd) != VK_SUCCESS) return fgac_fail("its command buffer did not end"), fgac_unblock(v);
+    fgac_post({sl, g, seq, v});
+}
+/// (after the head's submit, seq its number on the recordings' timeline) The tail handed over: its value on fgac_tl, 0 when nothing
+/// was recorded on the compute queue
+uint64_t fg_async_tail_submit(Recording& g, uint64_t seq) {
+    FgacSlot* sl = fgac_open;
+    if (!sl) return 0;
+    fgac_open = nullptr;
+    const int idx = (int)(sl - fgac_slots);
+    if (fgac_queries) vkCmdWriteTimestamp2(sl->cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, fgac_queries, 2 * idx + 1);
+    fgac_recording = false;
+    if (!fgac_thread_on) fgac_thread_on = true, std::thread(fgac_main).detach();
+    const uint64_t v = fgac_sent.load(std::memory_order_relaxed) + 1;
+    sl->value = v;
+    sl->timed = fgac_queries != VK_NULL_HANDLE;
+    fgac_sent.store(v, std::memory_order_release);
+    Recording* gp = &g;
+    if (!rec::post_part([sl, gp, seq, v] { fgac_end_and_post(sl, gp, seq, v); })) {
+        // (no hand-off by part: its packets made first (a boundary), then the same here)
+        rec::boundary(rec::B_vkEndCommandBuffer);
+        fgac_end_and_post(sl, gp, seq, v);
+    }
+    if (++fgac_st.tails % 600 == 0) {
+        logf("vk: frame generation on the compute queue: 600 tails, %.2f ms of GPU time each%s; submitted %.2f ms after the head on "
+             "average, %lld of them sending the head's batch themselves; the next head waited for the tail before %lld times over "
+             "0.1 ms (%.3f ms a frame on average), a slot %.3f ms (AC1)", fgac_st.gpu_n ? fgac_st.gpu_ns / 1e6 / fgac_st.gpu_n : 0.0,
+             fgac_st.gpu_n ? "" : " (not measured)", fgac_st.lag_ns / 1e6 / 600.0, (long long)fgac_st.forced,
+             (long long)fgac_st.head_waits, fgac_st.head_wait_ns / 1e6 / 600.0, fgac_st.slot_wait_ns / 1e6 / 600.0);
+        fgac_st.gpu_ns = fgac_st.gpu_n = fgac_st.head_wait_ns = fgac_st.head_waits = fgac_st.slot_wait_ns = 0;
+        fgac_st.lag_ns = fgac_st.forced = 0;
+    }
+    return v;
+}
+} // namespace
+thread_local uint64_t present_fg_value = 0;   // (vk_framegen.cpp display_main: the set's tail on fgac_tl, 0 outside it or on the graphics queue)
+bool fg_async_wanted() {
+    return fg_async_env() && !fgac_broken.load(std::memory_order_relaxed) && dev.present_queue && dev.present_family != dev.queue_family &&
+           rec_timeline;
+}
+void fg_async_share(VkImageCreateInfo& ci) {
+    if (!fg_async_env() || !dev.present_queue || dev.present_family == dev.queue_family || ci.sharingMode == VK_SHARING_MODE_CONCURRENT)
+        return;
+    static uint32_t families[2];
+    families[0] = dev.queue_family, families[1] = dev.present_family;
+    ci.sharingMode = VK_SHARING_MODE_CONCURRENT;
+    ci.queueFamilyIndexCount = 2, ci.pQueueFamilyIndices = families;
+}
+bool fg_async_recording() { return fgac_recording; }
+VkCommandBuffer fg_async_tail_begin(VkCommandBuffer head) {
+    if (!fgac_allowed || fgac_open || !fg_async_wanted() || !fgac_init()) return head;
+    FgacSlot& sl = fgac_slots[fgac_next];
+    if (sl.value) {   // (its last tail done: 3 tails back, long since in play)
+        const auto t0 = std::chrono::steady_clock::now();
+        if (!fgac_host_wait(sl.value, 1500000000ull)) return fgac_fail("a slot's tail not done in 1500 ms"), head;
+        fgac_st.slot_wait_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
+        if (sl.timed) {
+            uint64_t t[2] = {};
+            const int idx = fgac_next;
+            if (vkGetQueryPoolResults(dev.device, fgac_queries, 2 * idx, 2, sizeof t, t, sizeof t[0], VK_QUERY_RESULT_64_BIT) ==
+                    VK_SUCCESS && t[1] > t[0])
+                fgac_st.gpu_ns += (int64_t)((double)(t[1] - t[0]) * (double)dev.props.limits.timestampPeriod), fgac_st.gpu_n++;
+            sl.timed = false;
+        }
+    }
+    if (vkResetCommandPool(dev.device, sl.pool, 0) != VK_SUCCESS) return fgac_fail("its command pool did not reset"), head;
+    VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    if (vkBeginCommandBuffer(sl.cmd, &bi) != VK_SUCCESS) return fgac_fail("its command buffer did not begin"), head;
+    if (fgac_queries) {
+        vkCmdResetQueryPool(sl.cmd, fgac_queries, 2 * fgac_next, 2);
+        vkCmdWriteTimestamp2(sl.cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, fgac_queries, 2 * fgac_next);
+    }
+    fgac_next = (fgac_next + 1) % kFgacSlots;
+    fgac_open = &sl;
+    fgac_recording = true;
+    full_barrier(sl.cmd);   // (the head's writes, waited for on the recordings' timeline: made visible here)
+    return sl.cmd;
+}
+bool fg_async_wait(uint64_t value, uint32_t timeout_ms) {
+    if (!fgac_tl) return true;
+    if (!value) value = fgac_sent.load(std::memory_order_acquire);
+    return fgac_host_wait(value, (uint64_t)timeout_ms * 1000000ull);
+}
+namespace {
 /// The next recording slot, begun, for the submission that will signal value
 Recording& begin_recording(uint64_t value) {
     occ_collect();
     Recording& r = recordings[recording_index];
     recording_index = (recording_index + 1) % kRecordings;
+    if (r.fg_tail) {   // (AC1: the compute queue's tail recorded with this slot's head read its constants from the slot's stream, and
+                       // its submitting thread reads the slot's batch: both done first)
+        if (!fg_async_wait(r.fg_tail, 500)) logf("vk: frame generation on the compute queue: a recording slot reused before its tail was done (AC1)");
+        r.fg_tail = 0;
+    }
     if (r.value) {
         PROF(PROF_SLOTWAIT);
         const auto t0 = std::chrono::steady_clock::now();
@@ -1248,6 +1533,10 @@ Recording& begin_recording(uint64_t value) {
     texture_begin_recording(r.upload, value);
     draw_begin_recording(r.slot, r.cmd, value);
     rec::slot_done();
+    {   // (Longshot #2968, RX_VK_RECORDER_FAST: each recording encodes one way; the consumer decodes both)
+        static const bool env = !(getenv("RX_VK_RECORDER_FAST") && env_value_off(getenv("RX_VK_RECORDER_FAST")));
+        rec::g_fast.store(env, std::memory_order_relaxed);
+    }
     return r;
 }
 /// The game reads what the GPU wrote into its memory once the timeline reaches the submission; waiting on the host makes
@@ -3323,6 +3612,40 @@ struct QueueRun {   // (a queue stopped at a wait)
 std::unordered_map<uint64_t, QueueRun> qruns;
 std::atomic<int> blocked_n{0};                      // (queues stopped, for the other threads)
 std::chrono::steady_clock::time_point blocked_since;
+// (longshot, RX_VK_SYNC_WATCH_EVENT) what wakes sync_watch (see there). On unless 0 (docs/dev/standards.md, Switches); not measured in play yet
+bool sync_watch_event_on() {
+    static const bool v = [] {
+        const bool on = !(getenv("RX_VK_SYNC_WATCH_EVENT") && env_value_off(getenv("RX_VK_SYNC_WATCH_EVENT")));
+        logf("vk: the stopped queues' watch woken by a stopped queue and by the CPU's signals, not every millisecond: %s "
+             "(RX_VK_SYNC_WATCH_EVENT=0: every millisecond)", on ? "on" : "off");
+        return on;
+    }();
+    return v;
+}
+// (its lock, taken last and held for nothing else, and its condition variable: the process's, never destroyed, so a watch
+// asleep in it at the exit meets no destructor)
+struct OrderWatch {
+    std::mutex mu;
+    std::condition_variable cv;
+};
+OrderWatch& order_watch() {
+    static OrderWatch* const w = new OrderWatch;
+    return *w;
+}
+// (the event-driven watch started: set before its thread, at the first submit with the replay on the submitting thread, and
+// only with RX_VK_SYNC_WATCH_EVENT on. Unset (Threaded rendering, or the switch 0) nothing below is stored or kicked)
+std::atomic<bool> order_watch_on{false};
+std::atomic<int64_t> blocked_since_ns{0};   // (blocked_since, for the watch's timed wait: read without sync_order_mu)
+std::atomic<uint64_t> blocked_gen{0};       // (stopped intervals begun: a timed wait for an earlier one's deadline is redone)
+// (the watch's wakes, logged with the order's stats (log_order_stats): its sleeps with nothing stopped, until a deadline or a
+// kick, and of a millisecond; its looks; the kicks)
+std::atomic<int64_t> st_watch_waits[3], st_watch_looks{0}, st_watch_kicks{0};
+void sync_watch_kick() {
+    st_watch_kicks.fetch_add(1, std::memory_order_relaxed);
+    OrderWatch& w = order_watch();
+    { std::lock_guard lk(w.mu); }   // (the watch is asleep, or has yet to test again under it: no wake-up is lost)
+    w.cv.notify_one();
+}
 uint64_t done_max = 0, signaled = 0;                // (the newest value recorded whole; the timeline's last signal)
 int64_t st_stops, st_resumed, st_forced_waits, st_forced[4], st_resume_captures;   // (made to go by: presents, releases, waits, time)
 double st_stopped_max_ms;
@@ -3400,9 +3723,21 @@ bool waits_on_memory_event() {
 void update_blocked() {
     int n = 0;
     for (const auto& [queue, q] : qruns) n += q.blocked();
+    const int was = blocked_n.load();
+    const bool mem_was = ev_wait_in_memory.load(std::memory_order_acquire);
     ev_wait_in_memory.store(n && waits_on_memory_event(), std::memory_order_release);
-    if (n && !blocked_n.load()) blocked_since = std::chrono::steady_clock::now();
+    const bool watched = order_watch_on.load(std::memory_order_acquire);   // (RX_VK_SYNC_WATCH_EVENT on, its watch started)
+    if (n && !was) {
+        blocked_since = std::chrono::steady_clock::now();
+        if (watched) {
+            blocked_since_ns.store(std::chrono::duration_cast<std::chrono::nanoseconds>(blocked_since.time_since_epoch()).count());
+            blocked_gen.fetch_add(1);
+        }
+    }
     blocked_n = n;
+    // (longshot, RX_VK_SYNC_WATCH_EVENT) the watch is told of what it cannot see by itself: a queue stopped where none was (its
+    // hold_ms starts), or one now stopped at an event whose value is guest memory's (looked at every millisecond from now on)
+    if (watched && n && (!was || (!mem_was && ev_wait_in_memory.load(std::memory_order_acquire)))) sync_watch_kick();
     if (!n) {   // (the stopped work has gone on: its releases now)
         std::vector<nvn_tex> ts;
         std::vector<nvn_prog> ps;
@@ -3423,6 +3758,11 @@ void log_order_stats() {
          (long long)st_forced_waits, (long long)st_forced[0], (long long)st_forced[1], (long long)st_forced[2], hold_ms(),
          (long long)st_forced[3], st_stopped_max_ms, (long long)st_waits_met, (long long)st_waits_unmet,
          (long long)st_resume_captures, (long long)st_met_stops);
+    if (order_watch_on.load(std::memory_order_relaxed))
+        logf("vk: the stopped queues' watch (RX_VK_SYNC_WATCH_EVENT on): slept %lld times with nothing stopped, %lld until a "
+             "deadline or a kick, %lld a millisecond; looked %lld times; kicked %lld times",
+             (long long)st_watch_waits[0].load(), (long long)st_watch_waits[1].load(), (long long)st_watch_waits[2].load(),
+             (long long)st_watch_looks.load(), (long long)st_watch_kicks.load());
 }
 
 // ---- a burst: the pieces replayed one after the other with no memory work between them (a submit's job: its own
@@ -3725,15 +4065,78 @@ bool sync_settle_met() {
     return true;
 }
 std::atomic<int> gpu_waiters{0};   // (the game's threads in a wait for the GPU on recorded work of their own queue: GpuWaiter, at wait())
+// (RX_VK_SYNC_WATCH_EVENT on: when the latest of those waits ended, steady_clock nanoseconds, stored before its count goes down:
+// the watch, which no longer looks every millisecond, sees a wait that began and ended between two of its looks)
+std::atomic<int64_t> gpu_wait_end_ns{0};
+void gpu_wait_ended() {   // (GpuWaiter's end: the latest kept)
+    const int64_t end = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    int64_t seen = gpu_wait_end_ns.load(std::memory_order_relaxed);
+    while (seen < end && !gpu_wait_end_ns.compare_exchange_weak(seen, end, std::memory_order_relaxed)) {}
+}
+std::chrono::steady_clock::time_point gpu_wait_end() {
+    return std::chrono::steady_clock::time_point(std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+        std::chrono::nanoseconds(gpu_wait_end_ns.load(std::memory_order_relaxed))));
+}
 // (how often the stopped queues were held on past hold_ms for such a wait, and how often they were then made to go at the bound)
 std::atomic<int64_t> st_hold_gpu{0}, st_hold_gpu_forced{0};
+// (longshot, RX_VK_SYNC_WATCH_EVENT on) The watch woke every millisecond for the whole run (mkw_vk order: 1.4 % of a core in a
+// CPU profile of Hyrule Field on the experiment branch; not measured on main), to find nothing stopped nearly every time.
+// With the switch it sleeps until there is something for it:
+// - nothing stopped: until update_blocked says a queue stopped (sync_watch_kick);
+// - a queue stopped: until the CPU signals an event (event_signal_queued kicks it; ev_cpu_signals past ev_cpu_settled is a
+//   look to take, the test sync_settle_met has), or until hold_ms after the queues stopped (the rule below, as before). A
+//   queue stopping anew (blocked_gen) is a new deadline: the timed wait is redone for it. A wait met by a signal in the stream
+//   needs no watch: the thread that replays the signal holds sync_order_mu and looks at the queues before it lets go
+//   (schedule after run_submit, drain at a present), as sync_settle_met's comment says;
+// - every millisecond, as before: with a queue stopped at an event whose value is guest memory's (ev_wait_in_memory: a plain
+//   store meets it, nothing signals); after a look that found sync_order_mu taken (another thread replaying); and past
+//   hold_ms (where the rule may hold the queues on while a thread waits for the GPU, hold_gpu.h, and is asked again).
+// The rule's waits for the GPU: one under way at a look is seen as before; one that began and ended since, by when it ended
+// (gpu_wait_end_ns), so the queues are held hold_ms past it as the millisecond looks held them.
+// No wake-up is lost: the kicks take the watch's lock, under which the watch tests before it sleeps. A signal made while
+// nothing was stopped kicks nobody, and is seen when a queue then stops: event_signal_queued counts the signal, then (a full
+// fence between) reads blocked_n; update_blocked stores blocked_n, then kicks, and the watch reads the count after that; one
+// of the two sees the other. A CPU signal is looked at at once, not up to a millisecond later. Not measured yet.
+// RX_VK_SYNC_WATCH_EVENT=0: every millisecond, as before (nothing of the above stored or kicked: order_watch_on)
+bool watch_look_due() {
+    return ev_wait_in_memory.load() || ev_cpu_settled.load() != ev_cpu_signals.load();
+}
+std::chrono::steady_clock::time_point watch_hold_until() {   // (a millisecond past hold_ms: the rule's `held > hold_ms` is then true)
+    const auto since = std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::nanoseconds(blocked_since_ns.load()));
+    // (in milliseconds' own 64-bit count: RX_VK_HOLD_MS may be INT_MAX)
+    return std::chrono::steady_clock::time_point(since) + std::chrono::milliseconds(hold_ms()) + std::chrono::milliseconds(1);
+}
 void sync_watch() {
     SetThreadDescription(GetCurrentThread(), L"mkw_vk order");
+    const bool by_event = order_watch_on.load(std::memory_order_acquire);   // (set before this thread was made)
+    bool poll = false;   // (by_event: the next look in a millisecond, as before, not at the next kick)
     for (;;) {
-        Sleep(1);
+        if (by_event && !poll) {
+            OrderWatch& w = order_watch();
+            std::unique_lock wk(w.mu);
+            if (!blocked_n.load()) {
+                st_watch_waits[0].fetch_add(1, std::memory_order_relaxed);
+                w.cv.wait(wk, [] { return blocked_n.load() != 0; });
+            }
+            const uint64_t gen = blocked_gen.load();
+            if (!watch_look_due()) {
+                st_watch_waits[1].fetch_add(1, std::memory_order_relaxed);
+                w.cv.wait_until(wk, watch_hold_until(),
+                                [gen] { return !blocked_n.load() || watch_look_due() || blocked_gen.load() != gen; });
+                if (blocked_gen.load() != gen && !watch_look_due()) continue;   // (stopped anew: that one's deadline)
+            }
+        } else {
+            if (by_event) st_watch_waits[2].fetch_add(1, std::memory_order_relaxed);
+            Sleep(1);
+        }
+        poll = false;
         if (!blocked_n.load()) continue;
         std::unique_lock lk(sync_order_mu, std::try_to_lock);
-        if (!lk) continue;
+        if (!lk) {
+            poll = by_event;
+            continue;
+        }
+        if (by_event) st_watch_looks.fetch_add(1, std::memory_order_relaxed);
         burst_begin(0);   // (a signal from the CPU the thread that made it could not act on)
         schedule();
         burst_end();
@@ -3746,6 +4149,8 @@ void sync_watch() {
         const auto now = std::chrono::steady_clock::now();
         const bool gpu_wait = gpu_waiters.load(std::memory_order_acquire) > 0;
         if (gpu_wait) gpu_wait_seen = now;
+        // (none now: the end of the latest, stored before its count went down, which the load above saw)
+        else if (by_event) gpu_wait_seen = std::max(gpu_wait_seen, gpu_wait_end());
         if (!blocked_n.load()) {
             holding = false;
             continue;
@@ -3770,6 +4175,9 @@ void sync_watch() {
             update_blocked();
             break;
         }
+        // (RX_VK_SYNC_WATCH_EVENT on: still stopped, at a wait on guest memory's value or past hold_ms: looked at again in a
+        // millisecond)
+        poll = by_event && blocked_n.load() && (ev_wait_in_memory.load() || std::chrono::steady_clock::now() >= watch_hold_until());
     }
 }
 
@@ -3940,6 +4348,7 @@ struct GpuWaiter {
         if (counted) gpu_waiters.fetch_add(1, std::memory_order_acq_rel);
     }
     ~GpuWaiter() {
+        if (counted && order_watch_on.load(std::memory_order_relaxed)) gpu_wait_ended();   // (RX_VK_SYNC_WATCH_EVENT on: sync_watch)
         if (counted) gpu_waiters.fetch_sub(1, std::memory_order_acq_rel);
     }
 };
@@ -6018,11 +6427,21 @@ void do_present(const nvn_tex* t, const int crop[4]) {
         done_max = std::max(done_max, value), signaled = std::max(signaled, value);
         shot_ask_take();   // (an earlier present's, when the GPU is past it)
         if (fg_after) {
+            // (AC1: the tail before done on the compute queue first: this head writes what it read. Also once it has been turned
+            // off: the last tail there may still run)
+            fg_async_wait_before_head();
             // (its slot is free again once the next submit's value is reached: that one comes after it)
             Recording& g = begin_recording(value + 1);
+            fgac_allowed = true;
             interpolated = framegen_record(g.cmd, texture_view(tex, t, nullptr, VK_IMAGE_VIEW_TYPE_2D, ViewUse::Sample),
                                            sw, sh, crop, present_native_pq.load(std::memory_order_relaxed));
+            fgac_allowed = false;
             submit_recording(g, false);
+            if (fgac_open) {   // (AC1: the rest of it recorded on the compute queue: submitted there once the head is sent)
+                const uint64_t tail = fg_async_tail_submit(g, rec_seq);
+                g.fg_tail = tail;
+                framegen_async_tail(tail);
+            }
         }
         // (frame generation at Off or Auto, where DLSS-G is not asked: its feature, if made, let go, vk_dlss.cpp)
         if (swapchain_framegen() < 2) dlss_fg_idle();
@@ -6489,7 +6908,8 @@ std::atomic<bool> presenter_surface_lost{false};   // (the presenter thread's pr
 extern "C" int hos_ps5_exiting(void);   // (host/ps5/win32_ps5.c: the memory guard is closing the title)
 #endif
 void queue_flush_locked_ex(const VkCommandBufferSubmitInfo* extra_cb, const VkSemaphoreSubmitInfo* extra_wait,
-                           const VkSemaphoreSubmitInfo* extra_signal, VkFence fence);   // (above)
+                           const VkSemaphoreSubmitInfo* extra_signal, VkFence fence,
+                           const VkSemaphoreSubmitInfo* extra_wait2);   // (above)
 namespace {
 /// (2026-11-23, base PS5) The present's copy goes out in the frame's last held batch: one submission at the present, not two.
 /// On the console a submission made right behind another that the GPU is still running waits in sceAgcDriverSubmitDcb: the
@@ -6547,7 +6967,8 @@ void present_times_note(int64_t t0, int64_t t_fence, int64_t t_acq, int64_t t_re
 extern "C" int wsi_videoout_set_flip_rate(int rate) __attribute__((weak));
 extern "C" int hos_vi_fps_now(void);
 void perf30_flip_rate() {
-    static const bool on = getenv("HOS_PERF_30") && atoi(getenv("HOS_PERF_30")) != 0;
+    // (2026-12-07) Always active on PS5 whenever live cap is 30 fps and FG is off (unless HOS_PERF_30=0 / HOS_PERF_30_FLIP=0).
+    static const bool on = !(getenv("HOS_PERF_30") && atoi(getenv("HOS_PERF_30")) == 0);
     if (!on) return;
     static const bool flip = !(getenv("HOS_PERF_30_FLIP") && atoi(getenv("HOS_PERF_30_FLIP")) == 0);
     static int applied = -1;
@@ -6766,16 +7187,33 @@ void present_image(VkImage src, uint32_t sw, uint32_t sh, const int crop[4], VkI
     if (vkEndCommandBuffer(f.cmd) == VK_ERROR_DEVICE_LOST) device_lost();
     // after the image's acquisition. (Not on the timeline: one queue runs submits in order, and a wait for a value
     // another thread had counted but not yet submitted blocked the queue for good)
-    VkSemaphoreSubmitInfo waits[1] = {{VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO}};
+    VkSemaphoreSubmitInfo waits[2] = {{VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO}, {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO}};
     waits[0].semaphore = f.acquired;
     waits[0].stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+    // (AC1: a set made on the compute queue: its tail, seen done by the pacing thread already, waited for here too, so its writes
+    // are the copy's to read. 2026-12-07 AC1_DEADLOCK_FIX: never submit an unsignaled fgac_tl wait onto dev.queue or merge
+    // pend.cbs with it — the compute tail waits on rec_timeline signaled by dev.queue, so an unsignaled fgac_tl wait on
+    // dev.queue creates an ABBA GPU deadlock during heavy area-load bursts, 219.log & 234.log. Flush pend.cbs first and wait
+    // on the host until fgac_tl is signaled; in steady play fgac_host_wait(..., 0) returns true immediately with zero cost.)
+    bool fg_wait = present_fg_value && fgac_tl;
+    if (fg_wait && !fgac_host_wait(present_fg_value, 0)) {
+        {
+            std::lock_guard flk(dev.present_mu);
+            if (!pend.cbs.empty()) flush_reason = FR_PRESENT, queue_flush_locked();
+        }
+        if (!fgac_host_wait(present_fg_value, 1500000000ull)) fg_wait = false;
+    }
+    if (fg_wait) {
+        waits[1].semaphore = fgac_tl, waits[1].value = present_fg_value;
+        waits[1].stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+    }
     VkSemaphoreSubmitInfo signal{VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO};
     signal.semaphore = dev.swap_rendered[index];
     signal.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
     VkCommandBufferSubmitInfo cb{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO};
     cb.commandBuffer = f.cmd;
     VkSubmitInfo2 si{VK_STRUCTURE_TYPE_SUBMIT_INFO_2};
-    si.waitSemaphoreInfoCount = 1;
+    si.waitSemaphoreInfoCount = fg_wait ? 2 : 1;
     si.pWaitSemaphoreInfos = waits;
     si.commandBufferInfoCount = 1;
     si.pCommandBufferInfos = &cb;
@@ -6787,10 +7225,12 @@ void present_image(VkImage src, uint32_t sw, uint32_t sh, const int crop[4], VkI
     // (2026-11-23, base PS5) the copy in the frame's last held batch, one submission (present_merge_on). Not with present ahead
     // (its copies are presented later), nor while NVIDIA Reflex marks frames (the batch and the copy carry their own frames),
     // nor when nothing is held (the copy alone, as before)
+    // (AC1: merged with a made frame's tail wait too: the pacing thread saw the tail done before this copy, so the held work waits
+    // for nothing. Not merged, the copy waited ~2 ms a present in sceAgcDriverSubmitDcb behind the running batch: 215.log)
     const bool merge = present_merge_on() && !present_defer_into && reflex_frame() == 0 && !pend.cbs.empty();
     if (merge) {
         reflex_submit_ends();
-        queue_flush_locked_ex(&cb, &waits[0], &signal, f.done);
+        queue_flush_locked_ex(&cb, &waits[0], &signal, f.done, fg_wait ? &waits[1] : nullptr);
     } else {
         queue_flush_locked();
     }
@@ -6906,6 +7346,7 @@ static bool pq1_present(Frame& f, int slot, uint32_t index, VkImage src, uint32_
             if (std::chrono::steady_clock::now() - t0 > std::chrono::milliseconds(30)) return pq1_not(7, "the frame's GPU work not done in 30 ms"), false;
             std::this_thread::sleep_for(std::chrono::microseconds(100));
         }
+        if (present_fg_value && !fg_async_wait(present_fg_value, 30)) return pq1_not(11, "the set's compute-queue work not done in 30 ms"), false;
         pq1_waited_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
     }
     pq1_switch_wait(true);
@@ -8058,7 +8499,10 @@ void submit_q(const uint64_t* handles, int n, uint64_t queue) {
         }
         if (sync_waits_on()) {
             static std::once_flag watch;
-            std::call_once(watch, [] { std::thread(sync_watch).detach(); });
+            std::call_once(watch, [] {
+                order_watch_on.store(sync_watch_event_on(), std::memory_order_release);   // (before the watch: sync_watch reads it)
+                std::thread(sync_watch).detach();
+            });
             std::vector<uint64_t> h(handles, handles + std::max(n, 0));
             const uint64_t value = ++q_values;
             gf_note_value(value);
@@ -8196,11 +8640,19 @@ void register_texture_queued(int id, const nvn_tex* t, const nvn_view* v) {
 }
 void event_signal_queued(uint64_t gpu, uint32_t value) {
     if (!async_on()) {
-        std::lock_guard lk(ev_cpu_mu);
-        ev_cpu_pending.emplace_back(gpu, value);
-        ev_cpu_captures[gpu] = memory_captures_begun();   // (after the game's writes for it: cpu_signal_uncaptured)
-        ev_cpu_any.store(true, std::memory_order_release);
-        ev_cpu_signals.fetch_add(1, std::memory_order_release);   // (after it is in the list: schedule)
+        {
+            std::lock_guard lk(ev_cpu_mu);
+            ev_cpu_pending.emplace_back(gpu, value);
+            ev_cpu_captures[gpu] = memory_captures_begun();   // (after the game's writes for it: cpu_signal_uncaptured)
+            ev_cpu_any.store(true, std::memory_order_release);
+            ev_cpu_signals.fetch_add(1, std::memory_order_release);   // (after it is in the list: schedule)
+        }
+        // (longshot, RX_VK_SYNC_WATCH_EVENT on) with a queue stopped, the watch is woken to look (sync_watch). The count above, a
+        // full fence, then blocked_n: a queue that stops just now is either seen here, or its update_blocked sees the count
+        if (order_watch_on.load(std::memory_order_acquire)) {
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+            if (blocked_n.load()) sync_watch_kick();
+        }
         return;   // (sync_watch or the next submit lets the stopped ones on: not this thread, ~1.7 ms a frame of the critical path)
     }
     Job j{JOB_EVENT_SIGNAL};

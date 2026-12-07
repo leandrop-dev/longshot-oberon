@@ -62,7 +62,11 @@ struct Camera {
 struct State {
     std::mutex mu;
     Camera cam;               // (this frame's, since the last prepare)
-    Image color, depth, motion;
+    Image color;
+    // (AC1: two of the depth and motion, a frame each, with frame generation on the compute queue: the next frame's are made in its
+    // scene while the compute queue may still read this frame's. One otherwise: slot stays 0)
+    Image depth_slots[2], motion_slots[2];
+    int slot = 0;
     VkDescriptorSetLayout set = VK_NULL_HANDLE;
     VkPipelineLayout layout = VK_NULL_HANDLE;
     VkPipeline pipe = VK_NULL_HANDLE;
@@ -73,12 +77,14 @@ struct State {
     float last_vp[16]{};      // (the frame before's view-projection, and its jitter)
     float last_proj[16]{};    // (CAM_CUT1: the frame before's unjittered projection, for FOV/cut detection)
     float last_jitter[2]{};
+    dlss_math::SmartCamState smart_cam{};   // (CAM_CUT2: RX_VK_CAM_CUT_SMART=1)
     uint64_t last_frame = 0;  // (the frame prepare last ran, 0: none)
     VkFormat last_format = VK_FORMAT_UNDEFINED;
     bool last_psycho = false;
     std::chrono::steady_clock::time_point last_time{};
     Frame frame;              // (the last one prepared: take())
     bool have_frame = false;
+    const char* last_no_input = "none";   // (FG_HOLD_LOG)
     TemporalJitter jitter;
     // (value: vk_retirement_value when let go. The frames counted are the replay's: with no window (HOS_HEADLESS, as test runs
     // use) nothing waits for the present ring, and only the 48-slot recording ring bounds how far behind the GPU is, many frames
@@ -89,6 +95,8 @@ struct State {
     int reason_repeats = 0;
     bool told = false;
     bool told_chain = false;            // (GM2: take_motion's line, once)
+    bool told_async_copy = false;       // (AC1+INP1: RX_VK_FSR3_ASYNC_COPY=1)
+    bool told_cutscene = false;         // (G3: RX_VK_FSR3_CUTSCENE_INPUTS=1)
     std::atomic<uint64_t> taken{0};     // (take_motion's copies: motions_taken)
 };
 State& st() {
@@ -134,6 +142,7 @@ bool make_image(VkCommandBuffer cmd, Image& im, VkFormat format, uint32_t w, uin
     // (GM2: TRANSFER_DST, the chain's motion copied over this one's: take_motion; TRANSFER_SRC: frame generation's dumps)
     ic.usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
                VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    fg_async_share(ic);   // (AC1: read by frame generation on the compute queue)
     if (!create_image(ic, im.image, im.memory)) return im = {}, false;
     VkImageViewCreateInfo vc{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
     vc.image = im.image, vc.viewType = VK_IMAGE_VIEW_TYPE_2D, vc.format = format;
@@ -310,13 +319,21 @@ bool prepare(VkCommandBuffer cmd, Texture* in, VkImageView in_view, Frame& out) 
     struct Disturbed {   // (from here commands are recorded: the program's descriptor pushes are pushed again after)
         ~Disturbed() { descriptors_disturbed(); }
     } disturbed;
-    if (!make_image(cmd, s.color, VK_FORMAT_R16G16B16A16_SFLOAT, rw, rh) || !make_image(cmd, s.depth, VK_FORMAT_R32_SFLOAT, rw, rh) ||
-        !make_image(cmd, s.motion, VK_FORMAT_R16G16_SFLOAT, rw, rh))
+    if (fg_async_wanted()) s.slot ^= 1;   // (AC1)
+    Image& depth_im = s.depth_slots[s.slot];
+    Image& motion_im = s.motion_slots[s.slot];
+    if (!make_image(cmd, s.color, VK_FORMAT_R16G16B16A16_SFLOAT, rw, rh) || !make_image(cmd, depth_im, VK_FORMAT_R32_SFLOAT, rw, rh) ||
+        !make_image(cmd, motion_im, VK_FORMAT_R16G16_SFLOAT, rw, rh))
         return fail("its images were not made");
 
     const bool psycho = scene_tonemap_on();
-    bool reset = !s.last_frame || now - s.last_frame > 2 || s.frame.width != rw || s.frame.height != rh ||
-                 s.last_format != in->format || s.last_psycho != psycho;
+    uint8_t reset_reason = 0;
+    float cut_val = 0.0f;
+    const bool gap_reset = !s.last_frame || now - s.last_frame > 2;
+    const bool size_reset = s.frame.width != rw || s.frame.height != rh || s.last_format != in->format || s.last_psycho != psycho;
+    bool reset = gap_reset || size_reset;
+    if (gap_reset) reset_reason = 1;
+    else if (size_reset) reset_reason = 2;
     struct {
         float reproject[16];
         float jitter[2];
@@ -330,11 +347,29 @@ bool prepare(VkCommandBuffer cmd, Texture* in, VkImageView in_view, Frame& out) 
     std::memcpy(previous, s.last_vp, sizeof previous);
     dlss_math::unjitter(previous, s.last_jitter);
     bool motion = !reset && dlss_math::reprojection(cam.current, previous, pc.reproject);
-    // (2026-12-03, CAM_CUT1) Catch camera cuts, position teleports, and sudden FOV snaps directly from camera matrices.
+    if (!reset && !motion) reset_reason = 3;
+    // (2026-12-03, CAM_CUT1 / 2026-12-07, CAM_CUT2) Catch camera cuts, position teleports, and sudden FOV snaps directly from camera matrices.
     static const bool cam_cut_on = env_switch("RX_VK_CAM_CUT_RESET") != 0;
-    if (motion && cam_cut_on && dlss_math::is_camera_cut(pc.reproject, projection, s.last_proj)) {
-        motion = false;
-        reset = true;
+    static const bool cam_cut_smart = env_switch("RX_VK_CAM_CUT_SMART") != 0;
+    if (motion && cam_cut_on) {
+        dlss_math::CutDetail cd{};
+        bool is_cut = false;
+        if (cam_cut_smart) {
+            float cur_unjit[16];
+            std::memcpy(cur_unjit, cam.current, sizeof cur_unjit);
+            dlss_math::unjitter(cur_unjit, cam.jitter);
+            is_cut = dlss_math::is_camera_cut_smart(cur_unjit, projection, previous, s.last_proj, pc.reproject, s.smart_cam, &cd);
+        } else {
+            is_cut = dlss_math::is_camera_cut_detail(pc.reproject, projection, s.last_proj, &cd);
+        }
+        if (is_cut) {
+            motion = false;
+            reset = true;
+            reset_reason = (uint8_t)(3 + cd.kind);   // 4=fov, 5=rot, 6=pos, 7=singular
+            cut_val = cd.kind == 1 ? cd.fov_ratio : cd.kind == 2 ? cd.rot_val : cd.pos_val;
+        }
+    } else if (reset) {
+        s.smart_cam.reset();
     }
     if (!motion) reset = true;   // (without a valid reprojection, prior history has no mapping to this camera)
     pc.jitter[0] = cam.jitter[0], pc.jitter[1] = cam.jitter[1];
@@ -347,8 +382,8 @@ bool prepare(VkCommandBuffer cmd, Texture* in, VkImageView in_view, Frame& out) 
         const VkDescriptorImageInfo info[5] = {{s.point, in_view, VK_IMAGE_LAYOUT_GENERAL},
                                                {s.point, dview, ds_layout(cam.depth, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL)},
                                                {VK_NULL_HANDLE, s.color.view, VK_IMAGE_LAYOUT_GENERAL},
-                                               {VK_NULL_HANDLE, s.depth.view, VK_IMAGE_LAYOUT_GENERAL},
-                                               {VK_NULL_HANDLE, s.motion.view, VK_IMAGE_LAYOUT_GENERAL}};
+                                               {VK_NULL_HANDLE, depth_im.view, VK_IMAGE_LAYOUT_GENERAL},
+                                               {VK_NULL_HANDLE, motion_im.view, VK_IMAGE_LAYOUT_GENERAL}};
         VkWriteDescriptorSet w[5]{};
         for (uint32_t i = 0; i < 5; i++) {
             w[i] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
@@ -364,12 +399,14 @@ bool prepare(VkCommandBuffer cmd, Texture* in, VkImageView in_view, Frame& out) 
 
     const auto t = std::chrono::steady_clock::now();
     Frame f;
-    f.color = s.color.view, f.depth = s.depth.view, f.motion = s.motion.view;
-    f.depth_image = s.depth.image, f.motion_image = s.motion.image;   // (GM1)
+    f.color = s.color.view, f.depth = depth_im.view, f.motion = motion_im.view;
+    f.depth_image = depth_im.image, f.motion_image = motion_im.image;   // (GM1)
     f.width = rw, f.height = rh;
     dlss_math::jitter_to_pixels(cam.jitter, rw, rh, f.jitter);   // (in render pixels, x right and y down: FSR's, as DLSS's)
     f.camera = camera;
     f.reset = reset;
+    f.reset_reason = reset_reason;
+    f.cut_val = cut_val;
     f.frame_ms = s.last_time.time_since_epoch().count() && !reset
                      ? (float)std::min(250.0, std::chrono::duration<double, std::milli>(t - s.last_time).count())
                      : 16.667f;
@@ -398,10 +435,154 @@ bool prepare(VkCommandBuffer cmd, Texture* in, VkImageView in_view, Frame& out) 
 bool take(Frame& out) {
     State& s = st();
     std::lock_guard lk(s.mu);
-    const bool have = s.have_frame && texture_frame_no() - s.frame.frame <= 1;
+    const uint64_t now = texture_frame_no();
+    const bool have = s.have_frame && now - s.frame.frame <= 1;
+    if (!have) {
+        if (!s.have_frame) s.last_no_input = s.reason ? s.reason : (s.cam.valid && now - s.cam.frame <= 1 ? "no_upscale_dispatch" : "no_scene_cam");
+        else s.last_no_input = "stale_frame";
+    } else {
+        s.last_no_input = "none";
+    }
     s.have_frame = false;
     if (have) out = s.frame;
     return have;
+}
+
+const char* last_no_input_reason() {
+    State& s = st();
+    std::lock_guard lk(s.mu);
+    return s.last_no_input ? s.last_no_input : "none";
+}
+
+bool has_frame_now() {
+    State& s = st();
+    std::lock_guard lk(s.mu);
+    return s.have_frame && texture_frame_no() - s.frame.frame <= 1;
+}
+
+bool prepare_from_cam(VkCommandBuffer cmd) {
+    State& s = st();
+    std::lock_guard lk(s.mu);
+    free_dead();
+    const uint64_t now = texture_frame_no();
+    if (s.have_frame && now - s.frame.frame <= 1) return true;
+    const Camera cam = s.cam;
+    if (!cam.valid || now - cam.frame > 1) return false;
+    if (cam.depth_gen != texture_destroy_generation() || !cam.depth) return false;
+    const uint32_t rw = cam.width, rh = cam.height;
+    if (cam.depth->width != rw || cam.depth->height != rh || !(cam.depth->usage & VK_IMAGE_USAGE_SAMPLED_BIT) ||
+        cam.depth->samples != VK_SAMPLE_COUNT_1_BIT || !(cam.depth->aspect & VK_IMAGE_ASPECT_DEPTH_BIT))
+        return false;
+    float projection[16];
+    std::memcpy(projection, cam.projection, sizeof projection);
+    dlss_math::unjitter(projection, cam.jitter);
+    fsr3_math::Camera camera;
+    if (!fsr3_math::camera_from_projection(projection, camera)) return false;
+    if (!make_pipeline()) return false;
+    const VkImageView dview = depth_view(cam.depth);
+    if (!dview) return false;
+    s.cam.valid = false;
+    struct Disturbed {
+        ~Disturbed() { descriptors_disturbed(); }
+    } disturbed;
+    if (fg_async_wanted()) s.slot ^= 1;
+    Image& depth_im = s.depth_slots[s.slot];
+    Image& motion_im = s.motion_slots[s.slot];
+    if (!make_image(cmd, s.color, VK_FORMAT_R16G16B16A16_SFLOAT, rw, rh) ||
+        !make_image(cmd, depth_im, VK_FORMAT_R32_SFLOAT, rw, rh) ||
+        !make_image(cmd, motion_im, VK_FORMAT_R16G16_SFLOAT, rw, rh))
+        return false;
+    uint8_t reset_reason = 0;
+    float cut_val = 0.0f;
+    const bool gap_reset = !s.last_frame || now - s.last_frame > 2;
+    const bool size_reset = s.frame.width != rw || s.frame.height != rh;
+    bool reset = gap_reset || size_reset;
+    if (gap_reset) reset_reason = 1;
+    else if (size_reset) reset_reason = 2;
+    struct {
+        float reproject[16];
+        float jitter[2];
+        int32_t size[2];
+        int32_t flags;
+    } pc{};
+    float previous[16];
+    std::memcpy(previous, s.last_vp, sizeof previous);
+    dlss_math::unjitter(previous, s.last_jitter);
+    bool motion = !reset && dlss_math::reprojection(cam.current, previous, pc.reproject);
+    if (!reset && !motion) reset_reason = 3;
+    static const bool cam_cut_on = env_switch("RX_VK_CAM_CUT_RESET") != 0;
+    static const bool cam_cut_smart = env_switch("RX_VK_CAM_CUT_SMART") != 0;
+    if (motion && cam_cut_on) {
+        dlss_math::CutDetail cd{};
+        bool is_cut = false;
+        if (cam_cut_smart) {
+            float cur_unjit[16];
+            std::memcpy(cur_unjit, cam.current, sizeof cur_unjit);
+            dlss_math::unjitter(cur_unjit, cam.jitter);
+            is_cut = dlss_math::is_camera_cut_smart(cur_unjit, projection, previous, s.last_proj, pc.reproject, s.smart_cam, &cd);
+        } else {
+            is_cut = dlss_math::is_camera_cut_detail(pc.reproject, projection, s.last_proj, &cd);
+        }
+        if (is_cut) {
+            motion = false;
+            reset = true;
+            reset_reason = (uint8_t)(3 + cd.kind);
+            cut_val = cd.kind == 1 ? cd.fov_ratio : cd.kind == 2 ? cd.rot_val : cd.pos_val;
+        }
+    } else if (reset) {
+        s.smart_cam.reset();
+    }
+    if (!motion) reset = true;
+    pc.jitter[0] = cam.jitter[0], pc.jitter[1] = cam.jitter[1];
+    pc.size[0] = (int32_t)rw, pc.size[1] = (int32_t)rh;
+    pc.flags = (motion ? 1 : 0) | (camera.flip_depth ? 2 : 0);
+    full_barrier(cmd);
+    texture_transition_layout(cmd, cam.depth, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL);
+    const VkImageLayout dlay = ds_layout(cam.depth, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL);
+    {
+        const VkDescriptorImageInfo info[5] = {{s.point, dview, dlay},
+                                               {s.point, dview, dlay},
+                                               {VK_NULL_HANDLE, s.color.view, VK_IMAGE_LAYOUT_GENERAL},
+                                               {VK_NULL_HANDLE, depth_im.view, VK_IMAGE_LAYOUT_GENERAL},
+                                               {VK_NULL_HANDLE, motion_im.view, VK_IMAGE_LAYOUT_GENERAL}};
+        VkWriteDescriptorSet w[5]{};
+        for (uint32_t i = 0; i < 5; i++) {
+            w[i] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+            w[i].dstBinding = i, w[i].descriptorCount = 1, w[i].pImageInfo = &info[i];
+            w[i].descriptorType = i < 2 ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+        }
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s.pipe);
+        vkCmdPushDescriptorSetKHR(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s.layout, 0, 5, w);
+        vkCmdPushConstants(cmd, s.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, &pc);
+        vkCmdDispatch(cmd, (rw + 7) / 8, (rh + 7) / 8, 1);
+    }
+    full_barrier(cmd);
+    const auto t = std::chrono::steady_clock::now();
+    Frame f;
+    f.color = s.color.view, f.depth = depth_im.view, f.motion = motion_im.view;
+    f.depth_image = depth_im.image, f.motion_image = motion_im.image;
+    f.width = rw, f.height = rh;
+    dlss_math::jitter_to_pixels(cam.jitter, rw, rh, f.jitter);
+    f.camera = camera;
+    f.reset = reset;
+    f.reset_reason = reset_reason;
+    f.cut_val = cut_val;
+    f.frame_ms = s.last_time.time_since_epoch().count() && !reset
+                     ? (float)std::min(250.0, std::chrono::duration<double, std::milli>(t - s.last_time).count())
+                     : 16.667f;
+    f.frame = now;
+    s.frame = f, s.have_frame = true;
+    s.last_time = t;
+    s.last_frame = now;
+    std::memcpy(s.last_vp, cam.current, sizeof s.last_vp);
+    std::memcpy(s.last_proj, projection, sizeof s.last_proj);
+    s.last_jitter[0] = cam.jitter[0], s.last_jitter[1] = cam.jitter[1];
+    if (!s.told_cutscene) {
+        s.told_cutscene = true;
+        logf("vk: fsr3 inputs: prepared cutscene/no-upscale 3D depth+camera motion %ux%u directly from scene camera (G3, RX_VK_FSR3_CUTSCENE_INPUTS=1)",
+             rw, rh);
+    }
+    return true;
 }
 
 bool take_motion(VkCommandBuffer cmd, VkImage motion, uint32_t width, uint32_t height) {   // (GM2, from upstream)
@@ -409,7 +590,7 @@ bool take_motion(VkCommandBuffer cmd, VkImage motion, uint32_t width, uint32_t h
     std::lock_guard lk(s.mu);
     // (this frame's inputs, made at this dispatch, at the chain's size, with a frame before: the chain's then has one too)
     if (!motion || !s.have_frame || s.frame.frame != texture_frame_no() || s.frame.reset || s.frame.width != width ||
-        s.frame.height != height || !s.motion.image)
+        s.frame.height != height || !s.motion_slots[s.slot].image)
         return false;
     const auto barrier = [cmd](VkPipelineStageFlags2 src, VkAccessFlags2 src_access, VkPipelineStageFlags2 dst,
                                VkAccessFlags2 dst_access) {
@@ -425,7 +606,7 @@ bool take_motion(VkCommandBuffer cmd, VkImage motion, uint32_t width, uint32_t h
             VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT);
     const VkImageCopy c{{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0}, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0},
                         {width, height, 1}};
-    vkCmdCopyImage(cmd, motion, VK_IMAGE_LAYOUT_GENERAL, s.motion.image, VK_IMAGE_LAYOUT_GENERAL, 1, &c);
+    vkCmdCopyImage(cmd, motion, VK_IMAGE_LAYOUT_GENERAL, s.motion_slots[s.slot].image, VK_IMAGE_LAYOUT_GENERAL, 1, &c);
     barrier(VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
             VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT,
             VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_TRANSFER_READ_BIT);
@@ -443,19 +624,63 @@ bool share_with_temporal() {
     return on && !fsr3_wanted() && fsr3_on_chain() && temporal_wanted() && temporal_mode() == upscaler_rows::FSR3;
 }
 
+bool async_safe() {
+    static const bool async_copy = env_switch("RX_VK_FSR3_ASYNC_COPY") != 0;
+    return !share_with_temporal() || async_copy;
+}
+
 void publish_temporal(VkImageView color, VkImageView depth, VkImage depth_image, VkImageView motion, VkImage motion_image,
                       uint32_t width, uint32_t height, const float jitter[2], const fsr3_math::Camera& camera, bool reset,
-                      uint64_t frame) {
+                      uint64_t frame, VkCommandBuffer cmd, uint8_t reset_reason, float cut_val, bool faded_near_actor) {
     State& s = st();
     std::lock_guard lk(s.mu);
+    free_dead();
     const auto t = std::chrono::steady_clock::now();
+    VkImageView out_depth = depth, out_motion = motion;
+    VkImage out_depth_im = depth_image, out_motion_im = motion_image;
+    static const bool async_copy = env_switch("RX_VK_FSR3_ASYNC_COPY") != 0;
+    if (async_copy && fg_async_wanted() && cmd && depth_image && motion_image && width && height) {
+        s.slot ^= 1;
+        Image& dslot = s.depth_slots[s.slot];
+        Image& mslot = s.motion_slots[s.slot];
+        if (make_image(cmd, dslot, VK_FORMAT_R32_SFLOAT, width, height) &&
+            make_image(cmd, mslot, VK_FORMAT_R16G16_SFLOAT, width, height)) {
+            VkMemoryBarrier2 b{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+            b.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+            b.srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
+            b.dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+            b.dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT;
+            VkDependencyInfo di{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+            di.memoryBarrierCount = 1, di.pMemoryBarriers = &b;
+            vkCmdPipelineBarrier2(cmd, &di);
+            const VkImageCopy c{{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0},
+                                {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0}, {width, height, 1}};
+            vkCmdCopyImage(cmd, depth_image, VK_IMAGE_LAYOUT_GENERAL, dslot.image, VK_IMAGE_LAYOUT_GENERAL, 1, &c);
+            vkCmdCopyImage(cmd, motion_image, VK_IMAGE_LAYOUT_GENERAL, mslot.image, VK_IMAGE_LAYOUT_GENERAL, 1, &c);
+            b.srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+            b.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+            b.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+            b.dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_TRANSFER_READ_BIT;
+            vkCmdPipelineBarrier2(cmd, &di);
+            out_depth = dslot.view, out_depth_im = dslot.image;
+            out_motion = mslot.view, out_motion_im = mslot.image;
+            if (!s.told_async_copy) {
+                s.told_async_copy = true;
+                logf("vk: fsr3 inputs: copying temporal chain depth+motion into double-buffered async slots %ux%u "
+                     "(AC1+INP1, RX_VK_FSR3_ASYNC_COPY=1; skips duplicate fsr3_prep)", width, height);
+            }
+        }
+    }
     Frame f;
-    f.color = color, f.depth = depth, f.motion = motion;
-    f.depth_image = depth_image, f.motion_image = motion_image;
+    f.color = color, f.depth = out_depth, f.motion = out_motion;
+    f.depth_image = out_depth_im, f.motion_image = out_motion_im;
     f.width = width, f.height = height;
     f.jitter[0] = jitter[0], f.jitter[1] = jitter[1];
     f.camera = camera;
     f.reset = reset;
+    f.faded_near_actor = faded_near_actor;
+    f.reset_reason = reset_reason;
+    f.cut_val = cut_val;
     f.frame_ms = s.last_time.time_since_epoch().count() && !reset
                      ? (float)std::min(250.0, std::chrono::duration<double, std::milli>(t - s.last_time).count())
                      : 16.667f;

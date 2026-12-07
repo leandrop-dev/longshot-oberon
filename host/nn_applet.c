@@ -117,7 +117,7 @@ static int handheld(void) {
     return v;
 }
 /* (2026-12-03, HK1: HOS_HANDHELD_LOD / HOS_HANDHELD_FOLIAGE / HOS_HANDHELD_FOG) Independent opt-in env switches
-   allowing Docked profile (HOS_HANDHELD=0) to adopt Switch 2 Handheld's 3 LOD / foliage / volumetric-fog savings
+   allowing Docked profile (HOS_HANDHELD=0) to adopt NS2 Handheld's 3 LOD / foliage / volumetric-fog savings
    without changing display resolution, NVN swapchain crop, HUD, or FSR 3.1 Frame Generation (nx2/oot_patches.py). */
 static int handheld_knob_env(int *slot, const char *name, const char *desc) {
     int v = __atomic_load_n(slot, __ATOMIC_ACQUIRE);

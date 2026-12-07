@@ -5,7 +5,7 @@
    can play them, both bands at their own frequency and on their own side, instead of two motor strengths.
    SDL's Switch driver (src/joystick/hidapi/SDL_hidapi_switch.c, SDL 3.2 on: HIDAPI_DriverSwitch_SendJoystickEffect)
    takes a whole rumble output report, 0x10, packet number, then 4 bytes per side, and writes it in place of its own
-   rumble. SDL2's own driver and the other SDL drivers (Switch 2 controllers, the kernel's hid-nintendo, joysticks
+   rumble. SDL2's own driver and the other SDL drivers (NS2 controllers, the kernel's hid-nintendo, joysticks
    SDL combined, such as a Joy-Con pair) refuse it: those pads keep the motor path.
 
    The encoding is the one documented by the community's reverse engineering (Switchbrew's HID "Rumble data" page;

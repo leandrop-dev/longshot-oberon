@@ -3,6 +3,7 @@
 // and of their upload command buffers, each a pair of timestamps labelled by what it was. Every 600 presents it logs, per frame: the
 // kinds of span with their totals, and the labels that took the most GPU time.
 // RX_VK_PASS_TIMING=2: also the runs of consecutive draws of one program inside the passes ("prog" lines: GPU ms by program key).
+// RX_VK_PASS_TIMING=3: as 2, with frame generation by its parts ("fg ..." and "fsr3fi ..." spans) instead of one span (FGT2).
 // A timestamp waits for the GPU to finish what came before it, so profiled spans add up to more than an unprofiled frame (the
 // passes are ordered by full barriers anyway; the overlap that narrower barriers would allow is not measured here).
 #pragma once
@@ -14,6 +15,9 @@
 namespace mkwvk {
 
 bool gprof_on();
+/// (2026-12-07, FGT2) RX_VK_PASS_TIMING's level, 0 when off. 3: as 2, and frame generation timed by its parts (the copy in, the HUD-less
+/// frame, AMD FSR 3.1's passes, the fade fit, the HUD's tracking and composite, the set's copy) instead of as one "framegen (FGT1)" span
+int gprof_level();
 /// A recording begins in slot (its earlier work is done: its timings are collected first); the upload command buffer is the
 /// recording's other one (submitted ahead of cmd, only when it has work)
 void gprof_begin_recording(int slot, VkCommandBuffer cmd, VkCommandBuffer upload);

@@ -364,7 +364,7 @@ there). Backup `before_dc1`.
 frames>` skips the title. Log "a fade at game frame N (luma a -> b) (FD5)". Backup `before_fd5`.
 Tarball `rs1_dc1_fd5_1130.tgz`.
 
-## 20. Galaxydog PS5 (Star Fox, Switch 2, github.com/Noentiendosw2/Galaxydog-ps5) compared, and WS1 (11-30, ~04:00)
+## 20. Galaxydog PS5 (Star Fox, NS2, github.com/Noentiendosw2/Galaxydog-ps5) compared, and WS1 (11-30, ~04:00)
 Same stack as ours: static recompilation of the ARM64 code, NVN on Vulkan, RADV linked in (the same PS5_Vulkan revision 7f492b4c),
 base PS5, no mesh shaders, nongg. Its "4K60" is the author's claim with caveats: at 4K 70-75 % of the game at 60, dips to 30-35;
 1080p 90-95 %, dips to 50-55; worst case Corneria 38-45 fps at 3,500-4,100 draws. Its own notes: resolution barely matters, the

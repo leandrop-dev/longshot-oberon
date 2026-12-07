@@ -7,7 +7,7 @@
 // use and again when the CPU wrote the storage (page write generations, vk_memory.cpp), no re-upload once the GPU
 // wrote the image (it is the content then), every image in GENERAL layout. ASTC, which desktop NVIDIA GPUs do not
 // sample, is decoded on the GPU from its block-linear storage by Eden's decoder (host_shaders/astc_decoder.comp,
-// with the Switch 2 GOB swizzle); other formats are unswizzled on the CPU straight into the staging memory.
+// with the NS2 GOB swizzle); other formats are unswizzled on the CPU straight into the staging memory.
 #pragma once
 
 #include <string>

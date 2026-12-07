@@ -1,5 +1,5 @@
-# Longshot Oberon 3.0.0: longshot_env.txt. One NAME=value per line, # for comments. Copy this file into the title folder on
-# the console as longshot_env.txt (replace the old one). Every line here is set the way it was tested for 3.0.0: the ones
+# Longshot Oberon 3.1.0: longshot_env.txt. One NAME=value per line, # for comments. Copy this file into the title folder on
+# the console as longshot_env.txt (replace the old one). Every line here is set the way it was tested for 3.1.0: the ones
 # you can change to taste are marked "yours", the rest are tested values (some of them differ from the code's own default,
 # so keep them in the file even if they look like defaults).
 
@@ -12,7 +12,6 @@
 HOS_HANDHELD=0
 HOS_OUTPUT_RES=2560x1440
 HOS_PS5_DISPLAY=2560x1440
-HOS_RES_SCALE=1
 
 # ---- frame rate ----
 # locked, evenly paced 30 (each frame shown for two refreshes). 0: unlocked
@@ -32,7 +31,7 @@ RX_VK_FG_HUD=1
 RX_VK_FG_SNAP=1
 # low latency pacing: 1 shows each frame a few ms sooner
 RX_VK_FG_LOWLAT=1
-RX_VK_MIHAWKGEN=0
+RX_VK_FG_ASYNC=1
 
 # ---- motion blur (yours: 0-100, 0 off) ----
 # a camera-shutter blur on the 3D (never the HUD), along each pixel's own motion, so a pan at 30 doesn't step.
@@ -41,11 +40,10 @@ RX_VK_MIHAWKGEN=0
 RX_VK_MBLUR=15
 
 # ---- picture ----
-# yours: sharpening of the 3D before the HUD, 0-100
-RX_VK_UP_SHARPEN=15
+# sharpening of the 3D before the HUD is controlled by Sharpness in the in-game menu (longshot_options.ini)
 # the texture detail follows the upscaler's real resolution, a touch sharper than the game's own
 RX_VK_FSR_LOD=1
-RX_VK_DLSS_LOD_OFFSET=-1.5
+RX_VK_DLSS_LOD_OFFSET=-1.2
 # rain, smoke, fire, sparks and water distortion kept by FSR 3.1's upscaling instead of averaged away (its reactive mask)
 RX_VK_REACTIVE=1
 # the game's handheld settings used docked too, for GPU and memory room: its LOD start distance (LodStartDistCoef),

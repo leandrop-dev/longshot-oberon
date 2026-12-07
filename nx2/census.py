@@ -2,7 +2,7 @@
 translator (a64emit), counted by capstone mnemonic. Counts occurrences, so data in .text and padding are included;
 the per-function numbers come from lift.py (discovered code only).
 
-Usage:  python -I nx2/census.py [--exefs <dir>] [--modules main,sdk] [--top 40] [--nx2] (with the Switch 2 forms)
+Usage:  python -I nx2/census.py [--exefs <dir>] [--modules main,sdk] [--top 40] [--nx2] (with the NS2 forms)
 """
 import argparse
 import collections
@@ -24,7 +24,7 @@ def main():
     p.add_argument("--exefs", default=kit.EXEFS)
     p.add_argument("--modules", default="")
     p.add_argument("--top", type=int, default=40)
-    p.add_argument("--nx2", action="store_true", help="apply the Switch 2 instruction extension first")
+    p.add_argument("--nx2", action="store_true", help="apply the NS2 instruction extension first")
     a = p.parse_args()
     a.exefs = a.exefs or kit.need_exefs()
     if a.nx2:

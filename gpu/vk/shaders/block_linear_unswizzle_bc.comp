@@ -1,6 +1,6 @@
 #version 450
 // (2026-12-02, GPU_UNSWIZZLE_BC) Block-linear unswizzle for native BC1-BC7 textures (8- or 16-byte 4x4 blocks)
-// straight from the imported Switch 2 pool into the linear VRAM scratch buffer (bc_out), followed by
+// straight from the imported NS2 pool into the linear VRAM scratch buffer (bc_out), followed by
 // vkCmdCopyBufferToImage in <= 4 MB strips. Replaces 41-87 ms/texture CPU unswizzles (381 ms worst frame in 78.log)
 // with < 1 ms GPU compute dispatches at zero extra VRAM.
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
@@ -17,7 +17,7 @@ layout(push_constant) uniform PC {
     uint x_shift;            // 9 + block_height
     uint block_height;       // g.tile_h
     uint block_height_mask;  // (1 << g.tile_h) - 1
-    uint native_tiling;      // 1 (Switch 2 native GOB swizzle)
+    uint native_tiling;      // 1 (NS2 native GOB swizzle)
 } pc;
 
 layout(binding = 0, std430) readonly buffer InBuf { uvec2 in64[]; };

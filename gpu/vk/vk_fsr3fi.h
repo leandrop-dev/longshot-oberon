@@ -70,6 +70,10 @@ struct Inputs {
     /// fi_previous_source / made[0] (-16.6 MB VRAM at 1080p) and eliminates both 1080p full-frame copies + 3 barriers/frame.
     VkImageView prev_color = VK_NULL_HANDLE;
     VkImageView out_view = VK_NULL_HANDLE;
+
+    /// (2026-12-07, G10, RX_VK_DLSS_FADED_LINK=1) A blended skinned actor is < 1.8 m from the camera (faded Link in a
+    /// crawlspace): overrides RX_VK_FSR3_NEAR_TUNE for this frame so aggressive FI_NEAR_GUARD / FI_OF_GUARD protect the corridor.
+    bool faded_near_actor = false;
 };
 
 /// Whether this device can run the passes: push descriptors, every storage format the SDK's internal images need, and the
@@ -94,5 +98,9 @@ struct Inputs {
 
 /// Forgets the sequence, so the next frame is made with the reset flag set: a cut, a load, a resize.
 void reset();
+
+/// (2026-12-07, FG_HOLD_LOG) Number of non-reset frames where AMD's internal optical-flow scene-change detector
+/// (of_scd_output[1] & 0xf) silently forced a 30 fps repeat inside P_FI_INTERPOLATE (populated only when RX_VK_FG_HOLD_LOG=1).
+uint64_t scd_forced_repeats();
 
 } // namespace mkwvk::fsr3fi

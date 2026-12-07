@@ -470,6 +470,7 @@ bool create_device() {
         if (const char* e = getenv("RX_VK_PRESENT_QUEUE")) want = atoi(e) != 0;
         // (2026-11-30, PQ1: frame generation's copies to the screen on that queue: vk_replay.cpp pq1_present)
         if (const char* e = getenv("RX_VK_FG_ASYNC_PRESENT"); e && atoi(e) != 0) want = true;
+        if (fg_async_env()) want = true;   // (2026-12-07, AC1: frame generation's work on it, vk_replay.cpp)
         for (uint32_t i = 0; want && i < n && compute_family == UINT32_MAX; i++)
             if ((families[i].queueFlags & VK_QUEUE_COMPUTE_BIT) && !(families[i].queueFlags & VK_QUEUE_GRAPHICS_BIT))
                 compute_family = i;
@@ -1715,6 +1716,7 @@ void mkwvk_close_asked(void) {
     programs_census_log("close");
     module_ids_flush();
     page_table_census_log("close");   // (the guest pools the page table cannot reach: how many came, vk_memory.cpp)
+    pipe_fast_close();                // (Longshot #2991, RX_VK_PIPE_FAST: its summary, vk_draw.cpp)
     fsr4_close();             // (AMD FSR 4's tuned layers: their background builds stopped first, what they made then saved below)
     pipeline_cache_close();   // (in play: the pipelines made since the last save, kept for the next start)
     if (prep_running.load() && !prepare_stopped()) {

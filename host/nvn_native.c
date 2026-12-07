@@ -14,7 +14,7 @@
    addresses. Adapted from the MIT-licensed NVN layer of d2r-mobile / MacNativeGames (jhaizhou), which runs TOTK on
    Metal: its semantics, TOTK findings and command records; simplified here where noted.
 
-   mkw-recomp: TOTKPort's hos/nvn_native.c (e88744a) for Mario Kart World's NVN2 (API 231.39): the Switch 2 driver's
+   mkw-recomp: TOTKPort's hos/nvn_native.c (e88744a) for Mario Kart World's NVN2 (API 231.39): the NS2 driver's
    device limits, GPU addresses over the 64-bit guest window (identity below 1 TB, virtual pools above), and NVN2's
    own procs (program builders, native images, sparse tile layouts, recording modes). The SDK's exports reach the
    same functions as the proc table (nvn2_dispatch, from gen/nvn2_exports.c). */
@@ -191,7 +191,7 @@ NV(nvnDeviceFinalize) { ((nvn_dev *)P(0))->magic = 0; }
 NV(nvnDeviceGetProcAddress) { RET(U64(1) ? nvn_native_proc((const char *)GP(U64(1))) : 0); }
 /* (longshot) API version 231.40: OoT (SDK 22.2.8) skips its graphics setup unless the minor is >= 40 (main
    0x8348c11c); MKW's driver said 39, which MKW accepts too. */
-/* The Switch 2 NVN2 driver's device limits: its nvnDeviceGetInteger (sdk+0x65b680) run for every id under
+/* The NS2 NVN2 driver's device limits: its nvnDeviceGetInteger (sdk+0x65b680) run for every id under
    Unicorn with a zeroed device. The few it reads from device state (0 there) keep NVN1's value (TOTKPort). */
 static const int devinfo[] = {
     [0x00] = 231, [0x01] = 40, [0x02] = 14, [0x03] = 65536, [0x04] = 256, [0x05] = 8, [0x06] = 32, [0x07] = 4,
@@ -2818,7 +2818,7 @@ NV(nvnQueuePresentTexture) {
     hos_vi_native_presented(phases);
 }
 
-/* ---- NVN2 (mkw-recomp): what the Switch 2's NVN adds, as MKW uses it ---- */
+/* ---- NVN2 (mkw-recomp): what the NS2's NVN adds, as MKW uses it ---- */
 
 /* program builders: {device, stage count, NVNshaderData* (16-byte entries)}; the program takes the stages at
    InitializeFromBuilder */

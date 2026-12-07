@@ -35,6 +35,10 @@ stub() {   # RADV calls AGC, which the SDK has no stubs for: these name its impo
 }
 stub libSceAgc vendor/ps5/sdk/stubs/agc_canary_link_stub.c
 stub libSceAgcDriver vendor/ps5/sdk/stubs/agc_driver_canary_link_stub.c
+# (2026-12-06) and libSceAudioIn: the DualSense's microphone (host/ps5/ps5_mic.h). The SDK has no stub of it; ours is in
+# ps5/stubs/, after PS5_Grapnel's and PS5_RetroArch's. The eboot then imports the system's libSceAudioIn
+cc -std=c11 -O2 -fPIC -c "$root/ps5/stubs/libSceAudioIn_link_stub.c" -o "$work/link/obj/libSceAudioIn_stub.o"
+"$sdk/bin/prospero-lld" --shared -soname libSceAudioIn.prx -o "$work/link/stubs/libSceAudioIn.so" "$work/link/obj/libSceAudioIn_stub.o"
 # (base PS5) the heap by caller (host/ps5/heap_prof.c): the platform heap's wraps (heap_wrap.o in libps5platform.a) renamed
 # ps5w_*, and host/ps5/heap_prof.c's __wrap_* in front of them. With all twelve defined by the objects, the archive's own
 # heap_wrap.o is never pulled in
@@ -67,14 +71,15 @@ link() {
     "$work/link/obj/app_crt.o" "$work/link/obj/heap_wrap_ps5w.o" @"$work/objects.txt" \
     "$ffmpeg/lib/libavcodec.a" "$ffmpeg/lib/libswscale.a" "$ffmpeg/lib/libavutil.a" "$ffmpeg/lib/libdav1d.a" \
     "$deps/zstd/lib/libzstd.a" \
-    "$work/link/stubs/libSceAgc.so" "$work/link/stubs/libSceAgcDriver.so" \
+    "$work/link/stubs/libSceAgc.so" "$work/link/stubs/libSceAgcDriver.so" "$work/link/stubs/libSceAudioIn.so" \
     "${radv_link_inputs[@]}" \
     --as-needed "$sdk"/target/lib/*.so
 }
 # shellcheck disable=SC2086  # (PS5_LINK_EXTRA: options, split on spaces: ps5/build.py PS5_ORDER)
 link ${PS5_LINK_EXTRA:-}
 # What the modules a title loads export: the SDK's stubs but libkernel_sys's and libScePosixForWebKit's, and AGC's.
-for library in "$sdk"/target/lib/*.so "$work/link/stubs/libSceAgc.so" "$work/link/stubs/libSceAgcDriver.so"; do
+for library in "$sdk"/target/lib/*.so "$work/link/stubs/libSceAgc.so" "$work/link/stubs/libSceAgcDriver.so" \
+        "$work/link/stubs/libSceAudioIn.so"; do
     case ${library##*/} in libkernel_sys.so | libScePosixForWebKit.so) continue ;; esac
     "$sdk/bin/llvm-nm" -D --defined-only "$library" 2>/dev/null | awk '{ print $NF }'
 done | sort -u > "$work/link/exported.txt"
@@ -119,7 +124,7 @@ if zero > limit:
 PYEOF
 "$tool" link --in "$work/link/llvm-pie.elf" --out "$work/eboot.elf.new" \
     --stub-dir "$sdk/target/lib" --stub "$work/link/stubs/libSceAgc.so" \
-    --stub "$work/link/stubs/libSceAgcDriver.so" --module-sdk 0x02000009 \
+    --stub "$work/link/stubs/libSceAgcDriver.so" --stub "$work/link/stubs/libSceAudioIn.so" --module-sdk 0x02000009 \
     --companion-sdk 0x08050001 --file-name eboot.elf
 title_id=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["titleId"])' "$param")
 app="$root/dist/$title_id"

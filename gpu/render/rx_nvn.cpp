@@ -456,7 +456,7 @@ uint64_t bl_offset(uint32_t x, uint32_t y, uint32_t z, uint32_t width_bytes, uin
     const uint64_t gobs_x = (width_bytes + 63) >> 6;
     const uint64_t blocks_y = (height + (8u << bh) - 1) >> (3 + bh);
     const uint64_t block = 512ull << (bh + bd);
-    // (the Switch 2's GOB swizzle: the Tegra X1's with offset bits 5 and 6 swapped)
+    // (the NS2's GOB swizzle: the Tegra X1's with offset bits 5 and 6 swapped)
     const uint64_t gob = ((x & 63) >> 5) << 8 | ((y & 7) >> 2) << 7 | ((x & 31) >> 4) << 6 | ((y >> 1) & 1) << 5 |
                          (y & 1) << 4 | (x & 15);
     return (uint64_t)(z >> bd) * gobs_x * blocks_y * block + (uint64_t)(y >> (3 + bh)) * gobs_x * block +

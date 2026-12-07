@@ -61,15 +61,19 @@ void computeGameFieldMvs(FfxInt32x2 iPxPos)
     FfxUInt32 uLowPriorityFactor = FfxUInt32(ffxRound(ffxPow(MinDividedByMax(prevLuma, currLuma), 1.0f / 1.0f) * PRIORITY_LOW_MAX))
     * FfxUInt32(bPrevInside);
 
-    // (2026-12-03, FI_NEAR_GUARD) Near-camera see-through/depth-primed geometry (e.g. close-up faded Link in crawlspaces)
-    // writes tiny view-space depth (< 1.8 m) with huge MVs over the visible background behind it, so curBackbufferCol is
-    // the background while prevBackbufferCol at uv+MV mismatches wildly or goes off-screen. Demote its priority and skip
-    // spraying secondary vectors across the screen so it cannot overwrite valid background motion.
+    // (2026-12-03, FI_NEAR_GUARD / 2026-12-07, G9/G10 RX_VK_FSR3_NEAR_TUNE=1 via dispatchFlags bit 16)
+    // Near-camera see-through/depth-primed geometry (e.g. close-up faded Link in crawlspaces) writes tiny view-space depth
+    // with huge MVs over the visible background behind it. Bit 16 tightens the trigger so opaque close-up Link (shading/specular
+    // shifts or near screen edges) keeps full priority and secondary vectors while genuine see-through mismatches stay demoted.
     const FfxFloat32 fMvPx = length(fGameMotionVector * FfxFloat32x2(DisplaySize()));
     const FfxFloat32x3 fColDiff = abs(prevBackbufferCol - curBackbufferCol);
     const FfxFloat32 fColErr = ffxMax(fColDiff.r, ffxMax(fColDiff.g, fColDiff.b));
-    const FfxFloat32 fColFloor = 0.03f + 0.10f * ffxMax(currLuma, prevLuma);
-    const FfxBoolean bNearMismatch = (fViewSpaceDepth < 1.8f) && (fMvPx > 12.0f) && (!bPrevInside || fColErr > fColFloor);
+    const FfxBoolean bNearTune = (GetDispatchFlags() & (1u << 16)) != 0u;
+    const FfxFloat32 fColFloor = bNearTune ? (0.12f + 0.25f * ffxMax(currLuma, prevLuma))
+                                           : (0.03f + 0.10f * ffxMax(currLuma, prevLuma));
+    const FfxBoolean bNearMismatch = bNearTune
+        ? ((fViewSpaceDepth < 1.35f) && (fMvPx > 22.0f) && ((bPrevInside && fColErr > fColFloor) || (!bPrevInside && fViewSpaceDepth < 0.75f)))
+        : ((fViewSpaceDepth < 1.8f) && (fMvPx > 12.0f) && (!bPrevInside || fColErr > fColFloor));
     if (bNearMismatch)
     {
         uHighPriorityFactorPrimary = 1u;

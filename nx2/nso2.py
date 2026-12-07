@@ -1,6 +1,6 @@
-"""Switch 2 additions to a64-kit's NSO loader (tools/nso.py), applied by importing this module.
+"""NS2 additions to a64-kit's NSO loader (tools/nso.py), applied by importing this module.
 
-DT_RELR (tags 35/36/37): every Switch 2 module (main, sdk, subsdk*, rtld of MKW) keeps its relative relocations
+DT_RELR (tags 35/36/37): every NS2 module (main, sdk, subsdk*, rtld of MKW) keeps its relative relocations
 in the packed RELR format instead of RELA. Each RELR entry is either an address (even: relocate that word, then
 continue after it) or a bitmap (odd: bit i of the 63 bits above bit 0 relocates the word i words further on, then
 the cursor moves 63 words). The addend is implicit: the module offset stored at the location. They are added to

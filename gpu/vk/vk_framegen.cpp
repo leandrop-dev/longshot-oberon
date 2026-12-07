@@ -40,9 +40,6 @@ extern "C" uint64_t hos_ps5_direct_room(void);  // (FVG1: host/ps5/win32_ps5.c, 
 #include "vk_fsr3fi.h"
 #include "vk_menu.h"
 #include "vk_present_rect.h"
-#ifdef HOOKSHOT_MIHAWKGEN
-#include "framegen.h"   // (PS5_MihawkGen's generator, framegen/include: ps5/build.py)
-#endif
 #include "crt_policy.h"
 #include "vk_gprof.h"
 #include "vk_texture.h"
@@ -79,6 +76,15 @@ extern VmaAllocator vma;   // (vk_vma.cpp)
 #ifdef __PROSPERO__
 extern "C" int hos_oot_camera(double* yaw, double* pitch, int64_t* frame, int64_t* now);   // (host/hos_main.c)
 extern "C" int hos_oot_menu_open(void);   // (MN2: host/oot_menu.c, the game's pause or panel menu is up)
+extern "C" int hos_oot_menu_pages(void);  // (MC1: pause/panel/quick menu or a page opened from pause: Load/Save/Autosave)
+extern "C" int hos_oot_pause_menu_open(void);   // (2026-12-07, G8: pause/panel/options only, excluding L1/R1 quick menus)
+extern "C" int hos_oot_pause_pages(void);       // (2026-12-07, MC1+G8: pause/panel/options + Load/Save/Autosave, excluding quick menus)
+extern "C" int hos_oot_quick_menu_open(void);   // (2026-12-07, G8: L1/R1 quick-select menus only)
+#else
+static inline int hos_oot_menu_pages(void) { return 0; }
+static inline int hos_oot_pause_menu_open(void) { return 0; }
+static inline int hos_oot_pause_pages(void) { return 0; }
+static inline int hos_oot_quick_menu_open(void) { return 0; }
 #endif
 #include "shaders/hdr_encode_comp_spv.h"
 #include "shaders/crt_downsample_comp_spv.h"
@@ -100,6 +106,7 @@ bool upscaler_sharpened_recently();   // (2026-11-23, vk_temporal.cpp up_sharpen
 int display_refresh_mhz();   // (vk_main.cpp: the window's display, mHz; outside the unnamed namespace, where it is defined)
 extern std::atomic<uint32_t> present_kind;   // (vk_replay.cpp: the frame log's)
 void present_last_copy(VkFence* f, int64_t* at, uint32_t* kind);   // (vk_replay.cpp, PQ0: the last present copy's fence and submit time)
+extern thread_local uint64_t present_fg_value;   // (vk_replay.cpp, AC1: the set's tail on the compute queue, waited for by its copies)
 extern thread_local uint64_t present_ready_value;   // (vk_replay.cpp, PQ1: the recordings' value the picture is done at)
 uint64_t ps5_tex_reserve();   // (vk_texture.cpp: what is kept free for the game)
 uint64_t ps5_evict_band();    // (vk_texture.cpp: the band over it)
@@ -128,6 +135,7 @@ struct Job {
     OutSet* set;
     int64_t at;
     uint64_t value;   // (the recording that makes its frames)
+    uint64_t fg_value = 0;   // (AC1: its tail on the compute queue, on frame generation's own timeline; 0: all on the graphics queue)
 };
 struct Pipe {
     VkDescriptorSetLayout set = VK_NULL_HANDLE;
@@ -151,6 +159,7 @@ struct State {
     std::deque<Job> jobs;
     bool thread_started = false;
     OutSet* recorded = nullptr;   // (the set the last framegen_record filled, for framegen_queue)
+    uint64_t recorded_fg = 0;     // (AC1: its tail's value on the compute queue, framegen_async_tail)
     int64_t recorded_at = 0;
     int mult = 0;   // (the multiplier the sets' frames were made for)
     int64_t game_ns = 0;     // (Auto: the game's frame time, smoothed: the delay its frames are shown at)
@@ -449,6 +458,7 @@ bool make_img(Img& i, uint32_t w, uint32_t h, VkFormat f, VkImageUsageFlags usag
         ci.sharingMode = VK_SHARING_MODE_CONCURRENT;
         ci.queueFamilyIndexCount = 2, ci.pQueueFamilyIndices = families;
     }
+    fg_async_share(ci);   // (AC1: written on one queue, read on the other, no ownership moves)
     if (!create_image(ci, made.image, made.alloc)) return false;
     VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
     vi.image = made.image;
@@ -482,96 +492,6 @@ void to_general(VkCommandBuffer cmd, VkImage image) {
     d.pImageMemoryBarriers = &b;
     vkCmdPipelineBarrier2(cmd, &d);
 }
-
-#ifdef HOOKSHOT_MIHAWKGEN
-// (PS5_Hookshot) PS5_MihawkGen's trained network makes the frames between two of the game's, from their colour alone, at any
-// place between them (as PS5_RetroArch's tooling/framegen drives it): in place of the block matching below and of FSR 3.1's
-// midpoint. The generator keeps a descriptor set for each slot, and a slot is free again only once the recording that used it
-// has run: a slot for each made frame of each of the three sets, whose frames are shown before the set is filled again. It has
-// 8 slots, so two made frames a set (2x and 3x); more than that stays with the block matching.
-// RX_VK_MIHAWKGEN=1: on (MH0: off by default, never to be used). RX_VK_MIHAWKGEN_NET=<file>: the network (default framegen/network.fgw beside the game).
-constexpr int kNeuralASet = 2;
-struct Neural {
-    fg_context* ctx = nullptr;
-    bool tried = false;
-    std::vector<uint8_t> weights;
-} neural;
-
-void neural_drop() {   // (with drop_size: the device is idle)
-    if (neural.ctx) fg_context_destroy(neural.ctx);
-    neural.ctx = nullptr;
-    neural.tried = false;
-}
-
-bool neural_ready() {   // (after ensure_size: the context is made for the frames' size)
-    if (neural.tried) return neural.ctx != nullptr;
-    neural.tried = true;
-    // (2026-12-01, MH0: the user: MihawkGen is never to be used: with it on, the frames are its alone and everything this file
-    // does (game motion, HUD, fades, gate) is bypassed. Off unless RX_VK_MIHAWKGEN=1 is set explicitly; it was on by default)
-    if (const char* e = getenv("RX_VK_MIHAWKGEN"); !e || e[0] != '1') return false;
-    const char* path = getenv("RX_VK_MIHAWKGEN_NET");
-#ifdef __PROSPERO__
-    if (!path) path = "/app0/framegen/network.fgw";
-#else
-    if (!path) path = "framegen/network.fgw";
-#endif
-    if (neural.weights.empty())
-        if (FILE* f = fopen(path, "rb")) {
-            uint8_t part[65536];
-            for (size_t n; (n = fread(part, 1, sizeof part, f)) > 0;) neural.weights.insert(neural.weights.end(), part, part + n);
-            fclose(f);
-        }
-    char error[256] = "no network file";
-    const fg_create_info info{dev.device, dev.physical, fg.w, fg.h, 3 * kNeuralASet, VK_FORMAT_R8G8B8A8_UNORM, 0, 0};
-    if (neural.weights.empty() || fg_context_create(&info, &neural.ctx, error, sizeof error) != VK_SUCCESS ||
-        fg_context_load_network(neural.ctx, neural.weights.data(), neural.weights.size(), error, sizeof error) != VK_SUCCESS) {
-        logf("vk: MihawkGen: %s (%s): the renderer's own interpolation makes the frames", error, path);
-        if (neural.ctx) fg_context_destroy(neural.ctx);
-        neural.ctx = nullptr;
-        return false;
-    }
-    logf("vk: MihawkGen: its network makes the frames between the game's (%ux%u, %zu bytes of weights)", fg.w, fg.h,
-         neural.weights.size());
-    return true;
-}
-
-void neural_layout(VkCommandBuffer cmd, VkImage image, VkImageLayout from, VkImageLayout to) {
-    VkImageMemoryBarrier2 b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
-    b.srcStageMask = b.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
-    b.srcAccessMask = b.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
-    b.oldLayout = from;
-    b.newLayout = to;
-    b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-    b.image = image;
-    b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-    VkDependencyInfo d{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
-    d.imageMemoryBarrierCount = 1;
-    d.pImageMemoryBarriers = &b;
-    vkCmdPipelineBarrier2(cmd, &d);
-}
-
-/// The n frames at t[k] between fg.frames[prev] and fg.frames[cur] into out[k] (set: which of fg.sets they are for); false
-/// when the network does not make them (off, no network, more than a set's slots), and nothing is recorded
-bool neural_frames(VkCommandBuffer cmd, int set, int prev, int cur, int n, const float* t, const VkImageView* out) {
-    if (n < 1 || n > kNeuralASet || !neural_ready()) return false;
-    ::mkwvk::rec::boundary(::mkwvk::rec::B_DIRECT);   // (LS1, as PS5_Longshot #40: the generator records into cmd directly)
-    // (the generator reads its inputs as sampled images in the read-only layout and writes the output in GENERAL: framegen.h)
-    for (int i : {prev, cur})
-        neural_layout(cmd, fg.frames[i].image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-    for (int k = 0; k < n; k++) {
-        const VkImageView a = fg.frames[prev].view, b = fg.frames[cur].view;
-        const fg_frame_pair pair{a, b, a, b, b, t[k]};   // (the network reads the two colours only)
-        fg_record_generate(neural.ctx, cmd, (uint32_t)(set * kNeuralASet + k), FG_METHOD_NEURAL, &pair, out[k]);
-    }
-    note_work();   // (the generator's dispatches are not counted: the barriers after them are not left out)
-    for (int i : {prev, cur})
-        neural_layout(cmd, fg.frames[i].image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL);
-    static uint64_t made = 0, calls = 0;
-    made += (uint64_t)n;
-    if (++calls % 600 == 0) logf("vk: MihawkGen: %llu frames made in the last 600 presents", (unsigned long long)made), made = 0;
-    return true;
-}
-#endif
 
 // (FP1) The pyramid's images, with the frames' (drop_size, ensure_size)
 void pyr_drop_images() {
@@ -640,9 +560,6 @@ bool pyr_make(VkCommandBuffer cmd, uint32_t qw, uint32_t qh) {
 // Only after the display jobs and device have drained (ensure_size), or before any frame used these images.
 void drop_size() {
     pyr_drop_images();   // (FP1)
-#ifdef HOOKSHOT_MIHAWKGEN
-    neural_drop();
-#endif
     for (int i = 0; i < 2; i++) {
         drop_img(fg.frames[i]), drop_img(fg.lumas[i]), drop_img(fg.flows[i]);
     }
@@ -716,6 +633,7 @@ void pass(VkCommandBuffer cmd, const Pipe& p, std::initializer_list<std::pair<Vk
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, p.pipe);
     vkCmdPushDescriptorSetKHR(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, p.layout, 0, n, ws);
     if (push_bytes) vkCmdPushConstants(cmd, p.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, push_bytes, push);
+    descriptors_disturbed();   // (Longshot #2949 port: the draw path's last push constants and descriptors are not the bind point's now)
     vkCmdDispatch(cmd, (w + 7) / 8, (h + 7) / 8, 1);
     // (2026-12-02, FSR3_PERF1) Targeted compute->compute/transfer barrier instead of full_barrier (avoids ~27 full RDNA2
     // graphics/depth/color cache flushes per frame across hb_run's 22 dispatches + HUD1/FL1 passes; RX_VK_FG_FAST_BARRIER=0 reverts)
@@ -1351,6 +1269,7 @@ void fgdump_write(uint64_t value, float cam0, float cam1) {   // (FD2: the write
     if (value) {
         while (vk_timeline_completed() < value) std::this_thread::sleep_for(std::chrono::milliseconds(2));
     }
+    fg_async_wait(0, 500);   // (AC1: the copies may be a tail's on the compute queue: everything submitted there so far)
     vmaInvalidateAllocation(vma, fgd.alloc, 0, VK_WHOLE_SIZE);
     char path[256];
     const char* dir = fgdump_dir();
@@ -1570,6 +1489,7 @@ bool hb_run(VkCommandBuffer cmd, int prev, int cur, uint32_t w, uint32_t h, bool
     const auto step = [&](int mode, int flip, uint32_t dw, uint32_t dh, bool indirect_dst = false) {
         const int32_t pc[4] = {(int32_t)w, (int32_t)h, mode, flip};
         vkCmdPushConstants(cmd, hud.track_pipe.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, pc);
+        descriptors_disturbed();   // (Longshot #2949 port: as pass)
         vkCmdDispatch(cmd, (dw + 7) / 8, (dh + 7) / 8, 1);
         bar(indirect_dst);
     };
@@ -1756,7 +1676,7 @@ void synth_pass_inner(VkCommandBuffer cmd, VkImageView fa, VkImageView fb, const
         static int menu_was = 0;
         static std::chrono::steady_clock::time_point menu_changed{};
         static int64_t st_cuts = 0, st_menu = 0;
-        const int menu_now = hos_oot_menu_open() ? 1 : 0;
+        const int menu_now = hos_oot_menu_pages() ? 1 : 0;
         const auto tnow = std::chrono::steady_clock::now();
         // (2026-12-01, MN4: 47.log, leaving the L1 menu "a noticeable slowdown followed by a catch-up, as if the game were put in 30":
         // the menu's flag stays up 250 ms after its last update (host/oot_menu.c), while the cap is 60 and its frames pass through
@@ -1782,7 +1702,7 @@ void synth_pass_inner(VkCommandBuffer cmd, VkImageView fa, VkImageView fb, const
     // motion GM1 read was the last one drawn before the menu opened: the menu's pieces were fetched along the camera's last turn,
     // disagreed, and took the nearer frame whole. With a menu up, the image search's motion alone. RX_VK_FG_MENU_SEARCH=0: as before)
     static const bool mn2_on = !getenv("RX_VK_FG_MENU_SEARCH") || atoi(getenv("RX_VK_FG_MENU_SEARCH")) != 0;
-    const bool menu_up = mn2_on && f.pyramid && hos_oot_menu_open();
+    const bool menu_up = mn2_on && f.pyramid && hos_oot_menu_pages();
     if (f.game && !menu_up) {   // (GM1)
         static const float trust = std::clamp((float)(getenv("RX_VK_FG_GAMEMV_TRUST") ? atof(getenv("RX_VK_FG_GAMEMV_TRUST")) : 0.08), 0.0f, 1.0f);
         static const float bias = std::clamp((float)(getenv("RX_VK_FG_GAMEMV_BIAS") ? atof(getenv("RX_VK_FG_GAMEMV_BIAS")) : 0.02), -1.0f, 1.0f);
@@ -1846,7 +1766,7 @@ void synth_pass_frames(VkCommandBuffer cmd, VkImageView fa, VkImageView fb, cons
     static const float pct_scene = std::clamp((float)(getenv("RX_VK_FG_GATE_PCT") ? atof(getenv("RX_VK_FG_GATE_PCT")) : 15.0), 1.0f, 100.0f);
     static const float pct_menu = std::clamp((float)(getenv("RX_VK_FG_GATE_MENU_PCT") ? atof(getenv("RX_VK_FG_GATE_MENU_PCT")) : 25.0), 1.0f, 100.0f);
     static const bool mn2_gate = !getenv("RX_VK_FG_MENU_SEARCH") || atoi(getenv("RX_VK_FG_MENU_SEARCH")) != 0;
-    const bool menu = hos_oot_menu_open() != 0;
+    const bool menu = hos_oot_menu_pages() != 0;
     const bool scene_synth = f.game && !(mn2_gate && menu) && pyr.synth3.pipe;
     // (2026-11-30, CG6: the measuring run's worst frames (img_dump/more1): the title's Load list scrolling, torn, not gated: no
     // pause menu up (hos_oot_menu_open is the pause and panel menus'), so 45 % and 15 % of the picture moved. With no scene and
@@ -2071,9 +1991,17 @@ void display_main() {
             // frame before it and the line restarted at every late frame, a half second of uneven 30-ish steps. When the cap drops
             // (60 -> 30), the spacing is the new cap's period at once and the line starts again)
             static int cap_was = 0;
+            static const int qmode = (getenv("RX_VK_FG_QUICK_MENU") && *getenv("RX_VK_FG_QUICK_MENU")) ? atoi(getenv("RX_VK_FG_QUICK_MENU")) : 2;
             const int cap_now = hos_vi_fps_now();
             if (cap_now != cap_was) {
-                if (cap_was > 0 && cap_now > 0 && cap_now < cap_was) interval = 1000000000LL / cap_now, next_show = 0;
+                if (cap_was > 0 && cap_now > 0 && cap_now < cap_was) {
+                    interval = 1000000000LL / cap_now;
+                    if (qmode == 2) {
+                        if (next_show && next_show < now_ns()) next_show = 0;
+                    } else {
+                        next_show = 0;
+                    }
+                }
                 cap_was = cap_now;
             }
         }
@@ -2137,7 +2065,8 @@ void display_main() {
             // (2026-11-30, MU2: 33.log, HOS_MENU_60: the menu's frames came at 60, but PT1 took a few of them (19-20 ms on
             // average, its line at 20) to pass them through, and made frames between 60 fps frames meanwhile: the menu's
             // buttons scrambled while moving fast (sesh2 dump 3). The cap at 60 with the game's menu up is a pass-through at once)
-            if (hos_vi_fps_now() == 60 && hos_oot_menu_open()) through = true;
+            static const int pt_qmode = (getenv("RX_VK_FG_QUICK_MENU") && *getenv("RX_VK_FG_QUICK_MENU")) ? atoi(getenv("RX_VK_FG_QUICK_MENU")) : 2;
+            if (hos_vi_fps_now() == 60 && (pt_qmode == 1 ? hos_oot_pause_pages() : hos_oot_menu_pages())) through = true;
             // (2026-12-01, MU4: 46.log, leaving the L1 menu the game showed its 30 alone for a moment: the cap was back at 30 but the
             // frames' smoothed spacing took a few frames to climb past PT1's 24 ms. At a cap of 30 the game's frames cannot come at
             // 60: made frames again at once)
@@ -2162,6 +2091,19 @@ void display_main() {
             continue;
         }
         if (catch_up) stat.skipped += !through, next_show = 0;
+        if (j.fg_value) {   // (AC1: the set's tail on the compute queue done before its copies are submitted: the graphics queue waits for
+                            // nothing of the compute one. In play it is done ~5 ms after the head, as it was on the graphics queue)
+            static int late;
+            bool ready = fg_async_wait(j.fg_value, 200);
+            if (!ready) {
+                if (late++ < 8) logf("vk: frame generation on the compute queue: a set's tail not done in 200 ms (AC1)");
+                // (2026-12-07, AC1_DEADLOCK_FIX) Heavy area loads (e.g. Graveyard ASTC bursts) can delay the graphics head
+                // and compute tail past 200 ms. Keep waiting on the host instead of passing an unsignaled fgac_tl wait to
+                // dev.queue, which deadlocked ABBA with pend.cbs / rec_timeline in 219.log and 234.log.
+                ready = fg_async_wait(j.fg_value, 1300);
+            }
+            present_fg_value = ready ? j.fg_value : 0;
+        }
         if (timed) menu_note_frame(true, 0);   // (the overlay's game rate: Auto counts each game frame, given a refresh or not)
         // (longshot) Present ahead (#1702; RX_VK_PRESENT_AHEAD=0: off). Each frame's copy into the window was submitted at its
         // time, behind the game's next frame on the same queue, and shown only once that frame's rendering was done: at 2x the
@@ -2187,7 +2129,7 @@ void display_main() {
         // (LL1, and the GPU's done time for the log either way: polled while the thread waits)
         int64_t done_at = 0;
         const auto poll_done = [&] {
-            if (!done_at && j.value && vk_timeline_completed() >= j.value) {
+            if (!done_at && j.value && (j.fg_value ? fg_async_wait(j.fg_value, 0) : vk_timeline_completed() >= j.value)) {
                 done_at = now_ns();
                 stat.gpu_sum += done_at - j.at, stat.gpu_n++;
                 lead = lead ? (lead * 7 + (done_at - j.at)) / 8 : done_at - j.at;
@@ -2263,6 +2205,7 @@ void display_main() {
             (t - due > 2000000 ? stat.late : stat.on_time)++;
         }
         present_ready_value = 0;
+        present_fg_value = 0;
         std::lock_guard lk(fg.mu);
         j.set->busy = false;
         fg.cv.notify_all();
@@ -2538,42 +2481,111 @@ int fsr3fi_frame(VkCommandBuffer cmd, OutSet& set, int prev, int cur, bool scene
                  bool native_pq) {
     // (every 600 presents asked: how many FSR made, how many HUD-less, how many clean cuts/resets/menus, and how many without inputs)
     static uint64_t asked = 0, made = 0, made_hudless = 0, clean_holds = 0, no_inputs = 0;
-    if (++asked % 600 == 0)
+    // (2026-12-07, FG_HOLD_LOG) Exact per-reason hold/reset breakdown (RX_VK_FG_HOLD_LOG=1; off by default).
+    static const bool hold_log = getenv("RX_VK_FG_HOLD_LOG") && atoi(getenv("RX_VK_FG_HOLD_LOG")) != 0;
+    struct HoldStats {
+        uint64_t menu_pause = 0, menu_quick = 0, cut_pyr = 0, cut_fov = 0, cut_rot = 0, cut_pos = 0, cut_sing = 0;
+        uint64_t gap = 0, resize = 0, reproj = 0, temporal = 0, hudless_chg = 0, prev_bad = 0, fsr_seq = 0;
+        uint64_t no_cam = 0, no_upscale = 0, no_other = 0;
+        uint64_t last_scd = 0;
+        int64_t last_hold_ns = 0;
+        uint32_t logged = 0;
+    };
+    static HoldStats hs{};
+    const auto note_hold = [&](const char* why, double val) {
+        if (!hold_log) return;
+        const int64_t t = now_ns();
+        const double dt_ms = hs.last_hold_ns ? (double)(t - hs.last_hold_ns) / 1e6 : 0.0;
+        hs.last_hold_ns = t;
+        if (hs.logged < 64) {
+            hs.logged++;
+            logf("vk: fg hold-log: seq %llu reason=%s val=%.3f dt=%.1f ms", (unsigned long long)sequence, why, val, dt_ms);
+        }
+    };
+    if (++asked % 600 == 0) {
         logf("vk: fsr3fi: %llu of the last 600 made frames by FSR 3.1 (%llu HUD-less+HB2/FL1), %llu clean cut/menu/reset holds, "
              "%llu without 3D inputs (FSR3_HUD1)",
              (unsigned long long)made, (unsigned long long)made_hudless, (unsigned long long)clean_holds,
-             (unsigned long long)no_inputs),
-            made = made_hudless = clean_holds = no_inputs = 0;
+             (unsigned long long)no_inputs);
+        if (hold_log) {
+            const uint64_t scd_now = fsr3fi::scd_forced_repeats();
+            const uint64_t scd_d = scd_now - hs.last_scd;
+            hs.last_scd = scd_now;
+            logf("vk: fg hold-log (600p): pause=%llu quick=%llu pyr_cut=%llu cam_fov=%llu cam_rot=%llu cam_pos=%llu cam_sing=%llu "
+                 "gap=%llu resize=%llu reproj=%llu temp=%llu hudless=%llu prev=%llu seq=%llu no_cam=%llu no_up=%llu no_oth=%llu gpu_scd=%llu",
+                 (unsigned long long)hs.menu_pause, (unsigned long long)hs.menu_quick, (unsigned long long)hs.cut_pyr,
+                 (unsigned long long)hs.cut_fov, (unsigned long long)hs.cut_rot, (unsigned long long)hs.cut_pos,
+                 (unsigned long long)hs.cut_sing, (unsigned long long)hs.gap, (unsigned long long)hs.resize,
+                 (unsigned long long)hs.reproj, (unsigned long long)hs.temporal, (unsigned long long)hs.hudless_chg,
+                 (unsigned long long)hs.prev_bad, (unsigned long long)hs.fsr_seq, (unsigned long long)hs.no_cam,
+                 (unsigned long long)hs.no_upscale, (unsigned long long)hs.no_other, (unsigned long long)scd_d);
+            hs.menu_pause = hs.menu_quick = hs.cut_pyr = hs.cut_fov = hs.cut_rot = hs.cut_pos = hs.cut_sing = 0;
+            hs.gap = hs.resize = hs.reproj = hs.temporal = hs.hudless_chg = hs.prev_bad = hs.fsr_seq = 0;
+            hs.no_cam = hs.no_upscale = hs.no_other = 0;
+        }
+        made = made_hudless = clean_holds = no_inputs = 0;
+    }
 
     const VkImageCopy full_copy{{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0}, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0},
                                 {uw, uh, 1}};
     // (FSR3_CUT1: track gameplay camera turns for hard-cut detection and guard pause/panel menu transitions, matching CUT1/MN2/MN4)
     static const bool cut_on = !getenv("RX_VK_FG_CUT") || atoi(getenv("RX_VK_FG_CUT")) != 0;
     static const int close_ms = std::clamp(getenv("RX_VK_FG_MENU_CLOSE_MS") ? atoi(getenv("RX_VK_FG_MENU_CLOSE_MS")) : 0, 0, 2000);
+    // (2026-12-07, G8, RX_VK_FG_QUICK_MENU=1|2) Mode 1: keep L1/R1 quick menus at 30+FG (no hold, no reset).
+    // Mode 2: hold quick menus cleanly without calling fsr3fi::reset() and with zero close tail.
+    static const int qmode = (getenv("RX_VK_FG_QUICK_MENU") && *getenv("RX_VK_FG_QUICK_MENU")) ? atoi(getenv("RX_VK_FG_QUICK_MENU")) : 2;
     pyr_camera(pyr.cam);
-    const bool cut = cut_on && (std::fabs(pyr.cam[0]) > 0.35f * (float)uw || std::fabs(pyr.cam[1]) > 0.35f * (float)uh);
+    const bool pyr_cut = cut_on && (std::fabs(pyr.cam[0]) > 0.35f * (float)uw || std::fabs(pyr.cam[1]) > 0.35f * (float)uh);
     bool menu_hold = false;
+    bool quick_only_hold = false;
     if (cut_on) {
         static int menu_was = 0, menu_dir = 0;
         static std::chrono::steady_clock::time_point menu_changed{};
-        const int menu_now = hos_oot_menu_open() ? 1 : 0;
+        const int pause_now = hos_oot_pause_pages() ? 1 : 0;
+        const int quick_now = hos_oot_quick_menu_open() ? 1 : 0;
+        const int menu_now = qmode == 1 ? pause_now : (pause_now || quick_now ? 1 : 0);
         const auto tnow = std::chrono::steady_clock::now();
         if (menu_now != menu_was) menu_dir = menu_now ? 1 : -1, menu_was = menu_now, menu_changed = tnow;
         const auto hold = std::chrono::milliseconds(menu_dir > 0 ? 300 : close_ms);
         const bool menu_turning = menu_changed.time_since_epoch().count() && tnow - menu_changed < hold;
-        menu_hold = menu_now != 0 || menu_turning;
+        if (qmode == 2 && !pause_now && quick_now) {
+            menu_hold = true;
+            quick_only_hold = true;
+        } else {
+            menu_hold = menu_now != 0 || menu_turning;
+        }
     }
     if (menu_hold) {
         // (Pause/panel menu open or opening: never warp 2D menu UI with stale 3D depth/motion; reset FSR history for clean exit)
-        fsr3fi::reset();
+        if (!quick_only_hold) fsr3fi::reset();
+        GprofSpan sp(cmd, "fg menu hold copy");
         vkCmdCopyImage(cmd, fg.frames[prev].image, VK_IMAGE_LAYOUT_GENERAL, set.frame[0].image, VK_IMAGE_LAYOUT_GENERAL, 1,
                        &full_copy);
         clean_holds++;
+        if (hold_log) {
+            if (hos_oot_pause_pages()) hs.menu_pause++, note_hold("menu_pause", 1.0);
+            else hs.menu_quick++, note_hold("menu_quick", (double)qmode);
+        }
         return 1;
     }
 
     fsr3_inputs::Frame f;
-    if (!fsr3_inputs::take(f)) return no_inputs++, 0;
+    if (!fsr3_inputs::take(f)) {
+        no_inputs++;
+        if (hold_log) {
+            const char* r = fsr3_inputs::last_no_input_reason();
+            if (!strcmp(r, "no_scene_cam")) hs.no_cam++;
+            else if (!strcmp(r, "no_upscale_dispatch")) hs.no_upscale++;
+            else hs.no_other++;
+            note_hold(r, 0.0);
+        }
+        return 0;
+    }
+
+    // (2026-12-07, G12, RX_VK_FG_CUT_MATRIX_ONLY=1) Trust exact 3D camera-matrix cut detection when 3D inputs are present,
+    // instead of the async guest yaw/pitch pyr_camera heuristic (which trips at ~15 deg vertical pitch).
+    static const bool cut_matrix_only = !getenv("RX_VK_FG_CUT_MATRIX_ONLY") || atoi(getenv("RX_VK_FG_CUT_MATRIX_ONLY")) != 0;
+    const bool cut = !cut_matrix_only && pyr_cut;
 
     // (FSR3_HUD1: feed HUD-less scene whenever HUD1 + layer + HB2 are active so AMD's optical flow, disocclusion, and inpainting
     // never smear hearts/minimap/text; reset on any HUD-less <-> HUD-included boundary so history never mixes the two)
@@ -2595,6 +2607,7 @@ int fsr3fi_frame(VkCommandBuffer cmd, OutSet& set, int prev, int cur, bool scene
     in.camera = f.camera;
     in.frame_time_ms = f.frame_ms;
     in.reset = f.reset || cut || hudless_changed;
+    in.faded_near_actor = f.faded_near_actor;
     in.sequence = sequence;
     in.allow_alloc = fv_room(128ull << 20);   // (FSR3_MEM1: require 128 MB above PS5 reserve + evict band before allocating ~87 MB)
     // (2026-12-02, FSR3_PERF3) Zero-copy I/O: feed our already-live previous-frame view directly (eliminating fi_previous_source
@@ -2617,6 +2630,25 @@ int fsr3fi_frame(VkCommandBuffer cmd, OutSet& set, int prev, int cur, bool scene
             vkCmdCopyImage(cmd, fg.frames[prev].image, VK_IMAGE_LAYOUT_GENERAL, set.frame[0].image, VK_IMAGE_LAYOUT_GENERAL, 1,
                            &full_copy);
             clean_holds++;
+            if (hold_log) {
+                if (cut) hs.cut_pyr++, note_hold("cut_pyr", std::max(std::fabs(pyr.cam[0]), std::fabs(pyr.cam[1])));
+                else if (hudless_changed) hs.hudless_chg++, note_hold("hudless_changed", use_hudless ? 1.0 : 0.0);
+                else if (!prev_ok) hs.prev_bad++, note_hold("prev_not_ok", 0.0);
+                else if (f.reset) {
+                    switch (f.reset_reason) {
+                        case 1: hs.gap++, note_hold("input_gap", 0.0); break;
+                        case 2: hs.resize++, note_hold("input_resize", 0.0); break;
+                        case 3: hs.reproj++, note_hold("reproj_fail", 0.0); break;
+                        case 4: hs.cut_fov++, note_hold("cam_cut_fov", f.cut_val); break;
+                        case 5: hs.cut_rot++, note_hold("cam_cut_rot", f.cut_val); break;
+                        case 6: hs.cut_pos++, note_hold("cam_cut_pos", f.cut_val); break;
+                        case 7: hs.cut_sing++, note_hold("cam_cut_singular", f.cut_val); break;
+                        default: hs.temporal++, note_hold("temporal_reset", f.cut_val); break;
+                    }
+                } else {
+                    hs.fsr_seq++, note_hold("fsr_seq_reset", 0.0);
+                }
+            }
             return 1;
         }
         return 0;
@@ -2642,7 +2674,10 @@ int fsr3fi_frame(VkCommandBuffer cmd, OutSet& set, int prev, int cur, bool scene
         // With zero_copy, fade_fit overlaps P_FI_INPAINTING and its trailing COMPUTE->COMPUTE barrier syncs both before over_pipe!)
         gmo.f = f;
         gmo.have = !f.reset && f.motion && f.width && f.height;
-        fade_fit(cmd, prev, cur, hud.scenes[prev].view, hud.scenes[cur].view, uw, uh, gmo.have);
+        {
+            GprofSpan sp(cmd, "fg fade fit");
+            fade_fit(cmd, prev, cur, hud.scenes[prev].view, hud.scenes[cur].view, uw, uh, gmo.have);
+        }
         const bool fl = fadefit_on() && fadefit.ok && fadefit.par.view && pyr.ok;
         // (2026-12-02, HB3) With indirect-dispatch compaction (0 WGs idle, 20-40x fewer when bubbles move) + 10-round PROP,
         // speech-bubble & rupee-pickup 60 fps tracking is cheap enough to run ON by default under FSR 3.1 FI!
@@ -2652,7 +2687,12 @@ int fsr3fi_frame(VkCommandBuffer cmd, OutSet& set, int prev, int cur, bool scene
             if (const char* e = getenv("RX_VK_FG_HUDTRACK")) return atoi(e) != 0;
             return true;
         }();
-        if (hb_run(cmd, prev, cur, uw, uh, !fsr3_hudtrack)) {
+        bool hb_ran = false;
+        {
+            GprofSpan sp(cmd, "fg HUD tracking");
+            hb_ran = hb_run(cmd, prev, cur, uw, uh, !fsr3_hudtrack);
+        }
+        if (hb_ran) {
             if (zero_copy && !fl && !fsr3_hudtrack) {
                 // (Neither fade_fit nor hb_run emitted a COMPUTE->COMPUTE barrier after P_FI_INPAINTING: sync set.frame[0] now)
                 VkMemoryBarrier2 b{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
@@ -2668,10 +2708,16 @@ int fsr3fi_frame(VkCommandBuffer cmd, OutSet& set, int prev, int cur, bool scene
             // motion-compensated pixels to the unmoved prev/cur envelope and caused double-exposed shifting & 30 Hz strobing
             // during moving area-entry fades. pc.fl = 2 (FL1 on, no fade_clamp) / -1 (FL1 off, no fade_clamp);
             // RX_VK_FSR3_FADE_CLAMP=1 restores the legacy clamp for A/B.
+            // (2026-12-07, G2, RX_VK_FG_HUD_BLEND=1) Opt-in (off by default, matching fg_hud_composite.comp:110): bit 3
+            // (value +/-8) cross-fades changing unknown-alpha HUD overlays, but misclassifies opaque changing HUD elements
+            // like the minimap's rotating yellow vision cone as additive and bleeds the moving 3D background through them.
             static const bool fsr3_fade_clamp = getenv("RX_VK_FSR3_FADE_CLAMP") && atoi(getenv("RX_VK_FSR3_FADE_CLAMP")) != 0;
-            const int32_t fl_mode = fsr3_fade_clamp ? (fl ? 1 : 0) : (fl ? 2 : -1);
+            static const bool hud_blend = getenv("RX_VK_FG_HUD_BLEND") && atoi(getenv("RX_VK_FG_HUD_BLEND")) != 0;
+            int32_t fl_mode = fsr3_fade_clamp ? (fl ? 1 : 0) : (fl ? 2 : -1);
+            if (hud_blend) fl_mode = fl_mode >= 0 ? (fl_mode | 8) : -((-fl_mode) | 8);
             struct { int32_t w, h, pq; float t; int32_t fl; } pc{(int32_t)uw, (int32_t)uh, 0, 0.5f, fl_mode};
             const Pipe& over = hud.layer_hdr ? hud.over_pipe : hud.over_pipe_rgba8;
+            GprofSpan sp(cmd, "fg HUD composite");
             pass(cmd, over,
                  {{set.frame[0].view, VK_NULL_HANDLE}, {fg.frames[cur].view, fg.nearest}, {hud.layer.view, fg.nearest},
                   {hud.scenes[cur].view, fg.nearest}, {hud.hb_b.view, VK_NULL_HANDLE}, {hud.hb_tab.view, VK_NULL_HANDLE},
@@ -2807,6 +2853,7 @@ bool fv_ready(VkCommandBuffer cmd, uint32_t w, uint32_t h) {
 void fv_write(uint64_t value, int n) {   // (the worst's writer, a thread of its own)
     if (value)
         while (vk_timeline_completed() < value) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    fg_async_wait(0, 500);   // (AC1: as fgdump_write)
     vmaInvalidateAllocation(vma, fv.da, 0, VK_WHOLE_SIZE);
     const uint64_t frame = ((uint64_t)fv.w * fv.h * 4 + 255) & ~255ull, bytes = (uint64_t)fv.w * fv.h * 4;
     static const char* names[4] = {"prev", "made", "truth", "cur"};
@@ -2997,7 +3044,8 @@ bool framegen_record(VkCommandBuffer cmd, VkImageView src, uint32_t sw, uint32_t
     // (2026-11-29, FGT1: frame generation's GPU time was never measured; it runs in the frame's last batch, on the graphics queue,
     // after the scene. With RX_VK_PASS_TIMING=1 its whole recording is one span in the pass report, "framegen (FGT1)": what an
     // async-compute queue could take off the graphics queue. Off: nothing recorded)
-    GprofSpan fg_span(cmd, "framegen (FGT1)");
+    // (2026-12-07, FGT2: RX_VK_PASS_TIMING=3, its parts instead, each a span of its own: "fg ..." here, "fsr3fi ..." in vk_fsr3fi.cpp)
+    GprofSpan fg_span(gprof_level() >= 3 ? VK_NULL_HANDLE : cmd, "framegen (FGT1)");
     const PresentSourceRect source = present_source_rect(sw, sh, crop);
     const int x0 = (int)source.x, y0 = (int)source.y, w = (int)source.w, h = (int)source.h;
     if (!src || w <= 0 || h <= 0 || !init() || !ensure_size(cmd, (uint32_t)w, (uint32_t)h)) return false;
@@ -3050,9 +3098,16 @@ bool framegen_record(VkCommandBuffer cmd, VkImageView src, uint32_t sw, uint32_t
         fg.recorded_at = now;
         return true;
     }
-    pass(cmd, fg.copy, {{src, fg.nearest}, {fg.frames[cur].view, VK_NULL_HANDLE}}, uw, uh, pc, sizeof pc);
+    {
+        GprofSpan sp(cmd, "fg copy in");
+        pass(cmd, fg.copy, {{src, fg.nearest}, {fg.frames[cur].view, VK_NULL_HANDLE}}, uw, uh, pc, sizeof pc);
+    }
     // (HUD1: this frame's HUD-less frame, the search's luma from it; the made frames of the HUD-less pair, the HUD laid over)
-    const bool scene = hud_wanted() && hud_scene(cmd, cur, sw, sh, x0, y0, uw, uh, native_pq);
+    bool scene = false;
+    {
+        GprofSpan sp(cmd, "fg HUD-less frame and layer");
+        scene = hud_wanted() && hud_scene(cmd, cur, sw, sh, x0, y0, uw, uh, native_pq);
+    }
     if (hud_wanted() && !scene) hud.scene_ok[cur] = false;
     fgsrc.hudless = scene && hud.scene_ok[prev] && hud.layered && fg.have_prev && !hud.hb_failed;   // (HB1: its composite needs them)
     fgsrc.a = hud.scenes[prev].view, fgsrc.b = hud.scenes[cur].view, fgsrc.cur = cur;
@@ -3066,10 +3121,32 @@ bool framegen_record(VkCommandBuffer cmd, VkImageView src, uint32_t sw, uint32_t
     const bool fsr3_primary = !auto_rate && !fv_mode && m == 2 && fsr3fi::frames_wanted() != 0;
     bool built_luma = false;
     if (!fsr3_primary) {
+        GprofSpan sp(cmd, "fg luma pyramid");
         pass(cmd, fg.luma, {{scene ? hud.scenes[cur].view : fg.frames[cur].view, fg.nearest}, {fg.lumas[cur].view, VK_NULL_HANDLE}},
              qw, qh);
         pyr_down(cmd, cur);   // (FP1)
         built_luma = true;
+    }
+    // (2026-12-07, G3, RX_VK_FSR3_CUTSCENE_INPUTS=1) If a 3D cutscene drew a valid scene camera+depth without invoking
+    // the gameplay upscale network, prepare depth+camera motion on the graphics queue before handing off to async compute.
+    static const bool cutscene_inp = !getenv("RX_VK_FSR3_CUTSCENE_INPUTS") || atoi(getenv("RX_VK_FSR3_CUTSCENE_INPUTS")) != 0;
+    if (cutscene_inp && fsr3_primary && blend && !fsr3_inputs::has_frame_now())
+        fsr3_inputs::prepare_from_cam(cmd);
+    // (2026-12-07, AC1, RX_VK_FG_ASYNC=1) The graphics queue's part ends here: what follows reads frame generation's own images only
+    // (the frame pair, the HUD-less pair, the HUD's layer, the scene's depth and motion for FSR), and is recorded for the compute
+    // queue (vk_replay.cpp fg_async_tail_begin; cmd itself when it stays here). Not the measuring mode's frames, nor the generators
+    // that are not this renderer's own compute passes (DLSS-G), nor FSR's inputs while the temporal chain's are
+    // shared without RX_VK_FSR3_ASYNC_COPY=1 (those are the chain's images, made and remade on the graphics queue)
+    {
+        bool async_ok = !fv_mode && !swapchain_dlssg() && fsr3_inputs::async_safe();
+        if (async_ok) cmd = fg_async_tail_begin(cmd);
+        else if (fg_async_wanted()) {   // (said once a reason: RX_VK_FG_ASYNC=1 asked for, and this frame stays on the graphics queue)
+            static uint32_t said = 0;
+            const int why = fv_mode ? 0 : swapchain_dlssg() ? 1 : 2;
+            static const char* const text[] = {"the measuring mode", "DLSS-G makes the frames",
+                                               "FSR's inputs are the temporal chain's own (RX_VK_FSR3_ASYNC_COPY=1 or RX_VK_FSR3_SHARE_INPUTS=0 makes them async-safe)"};
+            if (!(said & (1u << why))) said |= 1u << why, logf("vk: frame generation on the graphics queue: %s (AC1, said once)", text[why]);
+        }
     }
     set->made = 0;
     set->shown = -1;
@@ -3079,19 +3156,91 @@ bool framegen_record(VkCommandBuffer cmd, VkImageView src, uint32_t sw, uint32_t
             // the present times bunch (the replay records frames late and in runs), and t from them ran 0.3-0.8 with the motion
             // stretched to match: frames measured at the wrong moment. RX_VK_FV_TIMED=1: from the present times, as FV1 did)
             static const bool timed = getenv("RX_VK_FV_TIMED") && atoi(getenv("RX_VK_FV_TIMED")) != 0;
-            const float tt = timed ? std::clamp((float)(fv.ts_truth - fv.ts_prev) / (float)(now - fv.ts_prev), 0.05f, 0.95f) : 0.5f;
-            fv_mv_scale = timed ? (float)(now - fv.ts_prev) / (float)(now - fv.ts_truth) : 2.0f;
-            const FlowOut f = make_flow(cmd, prev, cur, cw, ch);
-            synth_pass(cmd, prev, cur, f, fv.made.view, uw, uh, tt);
-            fv_mv_scale = 1.0f;
-            // (2026-11-30, LAB1) RX_VK_FG_DUMP=1 with the measuring mode: the dump is this pair's, every input frame generation
-            // used (both frames, their HUD-less scenes and the HUD's layer, the search's vectors, the scene's motion and depth),
-            // the made frame and the truth: frame generation run again off the console and scored against the truth
-            // (LAB1b: gameplay only, the scene's motion there: lab1/lab2 spent 17 of their 24 dumps on the title and menus)
-            if (f.pyramid && f.game) {
-                fgd_fv_made = &fv.made, fgd_fv_truth = &fv.truth;
-                fgdump_record(cmd, prev, cur, *set, tt, qw, qh);
-                fgd_fv_made = fgd_fv_truth = nullptr;
+            static const bool fv_fsr = getenv("RX_VK_FV_FSR") && atoi(getenv("RX_VK_FV_FSR")) != 0;
+            const float tt = (timed && !fv_fsr) ? std::clamp((float)(fv.ts_truth - fv.ts_prev) / (float)(now - fv.ts_prev), 0.05f, 0.95f) : 0.5f;
+            fv_mv_scale = (timed && !fv_fsr) ? (float)(now - fv.ts_prev) / (float)(now - fv.ts_truth) : 2.0f;
+            if (fv_fsr && fsr3fi::frames_wanted()) {
+                // (2026-12-07, FV_FSR, RX_VK_FV_FSR=1) Score AMD FSR 3.1 FI + HUD/fade composite directly against held-back
+                // real 60 fps truth frames (motion vectors scaled 2x to span the 2-frame interval prev -> cur).
+                static uint64_t fv_seq = 0;
+                static bool fv_fsr_told = false;
+                if (!fv_fsr_told) {
+                    fv_fsr_told = true;
+                    logf("vk: frame generation measuring mode (FV_FSR, RX_VK_FV_FSR=1): scoring AMD FSR 3.1 FI + HUD composite against 60 fps truth");
+                }
+                const VkImageCopy full_copy{{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0},
+                                            {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0}, {uw, uh, 1}};
+                fsr3_inputs::Frame fi;
+                bool ok_made = false;
+                if (fsr3_inputs::take(fi)) {
+                    const bool use_hudless = scene && hud.layered && !hud.hb_failed && hud.scenes[cur].image && hud.scenes[cur].view &&
+                                             hud.scene_ok[prev] && hud.scenes[prev].view;
+                    fsr3fi::Inputs in;
+                    in.color = use_hudless ? hud.scenes[cur].view : fg.frames[cur].view;
+                    in.color_image = use_hudless ? hud.scenes[cur].image : fg.frames[cur].image;
+                    in.color_format = VK_FORMAT_R8G8B8A8_UNORM;
+                    in.native_pq = native_pq;
+                    in.max_luminance = native_pq ? (float)std::clamp(opts.hdr_peak, 400, 10000) : 1.0f;
+                    in.width = uw, in.height = uh;
+                    in.depth = fi.depth, in.motion = fi.motion;
+                    in.render_width = fi.width, in.render_height = fi.height;
+                    in.motion_scale[0] = fv_mv_scale, in.motion_scale[1] = fv_mv_scale;
+                    in.jitter[0] = fi.jitter[0], in.jitter[1] = fi.jitter[1];
+                    in.camera = fi.camera;
+                    in.frame_time_ms = fi.frame_ms * fv_mv_scale;
+                    in.reset = fi.reset;
+                    in.faded_near_actor = fi.faded_near_actor;
+                    in.sequence = ++fv_seq;
+                    in.allow_alloc = fv_room(128ull << 20);
+                    in.prev_color = use_hudless ? hud.scenes[prev].view : fg.frames[prev].view;
+                    in.out_view = fv.made.view;
+                    ok_made = fsr3fi::generate(cmd, in);
+                    if (ok_made && use_hudless && fgsrc.hudless && fgsrc.cur == cur) {
+                        gmo.f = fi;
+                        gmo.have = !fi.reset && fi.motion && fi.width && fi.height;
+                        fade_fit(cmd, prev, cur, hud.scenes[prev].view, hud.scenes[cur].view, uw, uh, gmo.have);
+                        const bool fl = fadefit_on() && fadefit.ok && fadefit.par.view && pyr.ok;
+                        static const bool fsr3_hudtrack = [] {
+                            if (const char* e = getenv("RX_VK_FSR3_HUDTRACK")) return atoi(e) != 0;
+                            if (const char* e = getenv("RX_VK_FG_HUDTRACK")) return atoi(e) != 0;
+                            return true;
+                        }();
+                        if (hb_run(cmd, prev, cur, uw, uh, !fsr3_hudtrack)) {
+                            full_barrier(cmd);
+                            static const bool fsr3_fade_clamp = getenv("RX_VK_FSR3_FADE_CLAMP") && atoi(getenv("RX_VK_FSR3_FADE_CLAMP")) != 0;
+                            static const bool hud_blend = getenv("RX_VK_FG_HUD_BLEND") && atoi(getenv("RX_VK_FG_HUD_BLEND")) != 0;
+                            int32_t fl_mode = fsr3_fade_clamp ? (fl ? 1 : 0) : (fl ? 2 : -1);
+                            if (hud_blend) fl_mode = fl_mode >= 0 ? (fl_mode | 8) : -((-fl_mode) | 8);
+                            struct { int32_t w, h, pq; float t; int32_t fl; } hpc{(int32_t)uw, (int32_t)uh, 0, 0.5f, fl_mode};
+                            const Pipe& over = hud.layer_hdr ? hud.over_pipe : hud.over_pipe_rgba8;
+                            pass(cmd, over,
+                                 {{fv.made.view, VK_NULL_HANDLE}, {fg.frames[cur].view, fg.nearest}, {hud.layer.view, fg.nearest},
+                                  {hud.scenes[cur].view, fg.nearest}, {hud.hb_b.view, VK_NULL_HANDLE}, {hud.hb_tab.view, VK_NULL_HANDLE},
+                                  {fg.frames[prev].view, fg.nearest}, {hud.scenes[prev].view, fg.nearest},
+                                  {fl ? fadefit.par.view : hud.hb_tab.view, VK_NULL_HANDLE}},
+                                 uw, uh, &hpc, sizeof hpc);
+                        }
+                    }
+                }
+                if (!ok_made) {
+                    vkCmdCopyImage(cmd, fg.frames[prev].image, VK_IMAGE_LAYOUT_GENERAL, fv.made.image, VK_IMAGE_LAYOUT_GENERAL, 1,
+                                   &full_copy);
+                }
+                full_barrier(cmd);
+                fv_mv_scale = 1.0f;
+            } else {
+                const FlowOut f = make_flow(cmd, prev, cur, cw, ch);
+                synth_pass(cmd, prev, cur, f, fv.made.view, uw, uh, tt);
+                fv_mv_scale = 1.0f;
+                // (2026-11-30, LAB1) RX_VK_FG_DUMP=1 with the measuring mode: the dump is this pair's, every input frame generation
+                // used (both frames, their HUD-less scenes and the HUD's layer, the search's vectors, the scene's motion and depth),
+                // the made frame and the truth: frame generation run again off the console and scored against the truth
+                // (LAB1b: gameplay only, the scene's motion there: lab1/lab2 spent 17 of their 24 dumps on the title and menus)
+                if (f.pyramid && f.game) {
+                    fgd_fv_made = &fv.made, fgd_fv_truth = &fv.truth;
+                    fgdump_record(cmd, prev, cur, *set, tt, qw, qh);
+                    fgd_fv_made = fgd_fv_truth = nullptr;
+                }
             }
             fv.span += (double)(now - fv.ts_prev) / 1e6;
             fv_score(cmd, prev, cur, uw, uh, tt);
@@ -3119,18 +3268,8 @@ bool framegen_record(VkCommandBuffer cmd, VkImageView src, uint32_t sw, uint32_t
         } else {   // (nothing to blend from: the game's frame, and the timeline starts at it)
             n = 1, t[0] = 1.0f, at[0] = now, fg.slot_next = now + period;
         }
-        bool flow = false, neural_made = false;
+        bool flow = false;
         FlowOut flow_out{};
-#ifdef HOOKSHOT_MIHAWKGEN
-        if (blend) {   // (PS5_MihawkGen's network makes them where it can: neural_frames)
-            float nt[kMaxMult];
-            VkImageView out[kMaxMult];
-            int made = 0;
-            for (int k = 0; k < n; k++)
-                if (t[k] <= 0.999f) nt[made] = t[k], out[made++] = set->frame[k].view;
-            neural_made = neural_frames(cmd, (int)(set - fg.sets), prev, cur, made, nt, out);
-        }
-#endif
         for (int k = 0; k < n; k++) {
             set->game[k] = t[k] > 0.999f;
             set->due[k] = at[k] + fg.game_ns;
@@ -3141,7 +3280,6 @@ bool framegen_record(VkCommandBuffer cmd, VkImageView src, uint32_t sw, uint32_t
                                VK_IMAGE_LAYOUT_GENERAL, 1, &c);
                 continue;
             }
-            if (neural_made) continue;
             if (!flow) flow = true, flow_out = make_flow(cmd, prev, cur, cw, ch);   // (FP1: coarse to fine, or the block matching)
             synth_pass(cmd, prev, cur, flow_out, set->frame[k].view, uw, uh, t[k]);
         }
@@ -3167,15 +3305,6 @@ bool framegen_record(VkCommandBuffer cmd, VkImageView src, uint32_t sw, uint32_t
     FgMaker maker = set->made ? FgMaker::Dlss : FgMaker::None;
     // (longshot) At 2x, AMD FSR 3.1's frame interpolation where it runs; it makes the midpoint only, so 3x and more (and Auto,
     // above) stay with the interpolation below, as does any present it does not take
-#ifdef HOOKSHOT_MIHAWKGEN
-    if (set->made == 0 && blend && m > 1) {   // (PS5_MihawkGen's network first, where it is built in and makes them: neural_frames)
-        float nt[kMaxMult];
-        VkImageView out[kMaxMult];
-        for (int k = 1; k < m; k++) nt[k - 1] = (float)k / (float)m, out[k - 1] = set->frame[k - 1].view;
-        if (neural_frames(cmd, (int)(set - fg.sets), prev, cur, m - 1, nt, out)) set->made = m - 1;
-        if (maker == FgMaker::None && set->made) maker = FgMaker::BuiltIn;   // (the menu's "by": the renderer's own, as far as it can say)
-    }
-#endif
     if (set->made == 0 && blend && m == 2 && fsr3fi::frames_wanted())
         set->made = fsr3fi_frame(cmd, *set, prev, cur, scene, uw, uh, sequence, native_pq);
     if (maker == FgMaker::None && set->made) maker = FgMaker::Fsr3;
@@ -3195,8 +3324,11 @@ bool framegen_record(VkCommandBuffer cmd, VkImageView src, uint32_t sw, uint32_t
     note_maker(maker);
     const VkImageCopy c{{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0}, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0},
                         {uw, uh, 1}};
-    vkCmdCopyImage(cmd, fg.frames[cur].image, VK_IMAGE_LAYOUT_GENERAL, set->frame[set->made].image,
-                   VK_IMAGE_LAYOUT_GENERAL, 1, &c);
+    {
+        GprofSpan sp(cmd, "fg set copy");
+        vkCmdCopyImage(cmd, fg.frames[cur].image, VK_IMAGE_LAYOUT_GENERAL, set->frame[set->made].image,
+                       VK_IMAGE_LAYOUT_GENERAL, 1, &c);
+    }
     full_barrier(cmd);
     fg.have_prev = true;
     fg.cur = prev;
@@ -3208,10 +3340,12 @@ bool framegen_record(VkCommandBuffer cmd, VkImageView src, uint32_t sw, uint32_t
 void framegen_queue(uint64_t value) {
     if (!fg.recorded) return;
     std::lock_guard lk(fg.mu);
-    fg.jobs.push_back({fg.recorded, fg.recorded_at, value});
+    fg.jobs.push_back({fg.recorded, fg.recorded_at, value, fg.recorded_fg});
     fg.recorded = nullptr;
+    fg.recorded_fg = 0;
     fg.cv.notify_all();
 }
+void framegen_async_tail(uint64_t fg_value) { fg.recorded_fg = fg_value; }
 
 /// Each present (vk_replay.cpp): ultrawide's menu setting to the game's side, and the sides to treat now
 void wide_sides_tick() { wide_now = wide_sides(); }

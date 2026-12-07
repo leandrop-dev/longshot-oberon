@@ -3,7 +3,7 @@
 // use and when page write generations show the storage written, the GPU-owned rule (an image the GPU wrote is the
 // content), every image in GENERAL layout, deferred destruction. The GPU ASTC decode is Eden's
 // (video_core/host_shaders/astc_decoder.comp and renderer_vulkan/vk_compute_pass.cpp ASTCDecoderPass, GPL), the CPU
-// unswizzle suyu's (video_core/textures/decoders.cpp, with the Switch 2 GOB swizzle).
+// unswizzle suyu's (video_core/textures/decoders.cpp, with the NS2 GOB swizzle).
 //
 // Formats share images by class: an image is made in the format first asked for (sRGB as its UNORM twin), with
 // MUTABLE_FORMAT, so that a texture rendered as RGBA8 and sampled as RGBA8_SRGB, or written as R32UI and read as
@@ -827,7 +827,7 @@ bool astc_ready() {
     vkDestroyShaderModule(dev.device, m, nullptr);
     if (r != VK_SUCCESS) return false;
     state = 1;
-    logf("vk: ASTC is decoded on the GPU (Eden's decoder, Switch 2 tiling)");
+    logf("vk: ASTC is decoded on the GPU (Eden's decoder, NS2 tiling)");
     return true;
 }
 
@@ -1728,6 +1728,7 @@ bool upload_astc_gpu(Texture& tex, uint64_t total, const Ranges* dirty) {
             w[1].pImageInfo = &ii;
             vkCmdPushDescriptorSetKHR(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, astc_layout, 0, 2, w);
             vkCmdPushConstants(cmd, astc_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, &pc);
+            descriptors_disturbed();   // (Longshot #2949 port: the draw path's push-constant cache forgets its last push)
             vkCmdDispatch(cmd, (g.tw + 7) / 8, (g.th + 7) / 8, n);
             if (tex.bc) {
                 const uint32_t iw = std::max(1u, tex.width >> level), ih = std::max(1u, tex.height >> level);
@@ -5726,9 +5727,17 @@ struct Compact {
     uint64_t next_check = 0;               // (the present from which another compaction may start)
     uint64_t moved = 0, moved_bytes = 0, ignored = 0, passes = 0;   // (of the compaction under way)
     uint64_t runs = 0, all_moved = 0, all_freed = 0;
+    uint32_t stalls = 0;
     // (the driver's count over 90% of what it allows, texture_frame's look every 10 presents: vram_compact.h)
     bool pressed = false;
 } compact;
+#ifdef __PROSPERO__
+// (2026-12-07, PS5_COMPACT_PRESS) After ZP4/ZP2 purges an old area's textures, wake compaction once the evicted dead list
+// has drained (~15 presents) instead of waiting out the idle cooldown while 16 MB blocks sit half-empty (241.log).
+static void compact_wake_after_purge() {
+    if (!compact.stalls && compact.next_check > frame_no + 15) compact.next_check = frame_no + 15;
+}
+#endif
 const Texture* present_source = nullptr;   // (what the present shows this frame: do_present holds its image and view)
 void compact_step(uint64_t completed) {
     if (!compact_on()) return;
@@ -5743,17 +5752,16 @@ void compact_step(uint64_t completed) {
         // (ProjectReLink 4decf67, issue 136, adapted: a pass end of 50 ms or more, where VMA gives the emptied blocks back,
         // ends this compaction at once, and the next one waits four times longer each time it happens again, up to hours:
         // whatever the driver is slow at there is not paid in a row. The frees themselves go to vk_vma.cpp's free thread)
-        static uint32_t stalls = 0;
         const auto end_t0 = std::chrono::steady_clock::now();
         bool more = image_compact_pass_end(&freed, &blocks);
         const double end_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - end_t0).count();
         if (end_ms >= 50.0) {
             if (more) more = image_compact_pass_end_now(&freed, &blocks);
-            stalls = std::min<uint32_t>(stalls + 1, 6);
+            compact.stalls = std::min<uint32_t>(compact.stalls + 1, 6);
             logf("vk: the VRAM compaction stopped after a pass end of %.0f ms: the next one in %llu presents at the soonest",
-                 end_ms, (unsigned long long)(120ull << (2 * stalls)));
+                 end_ms, (unsigned long long)(120ull << (2 * compact.stalls)));
         } else if (!more) {
-            stalls = 0;
+            compact.stalls = 0;
         }
         if (!more) {
             compact.all_moved += compact.moved, compact.all_freed += freed;
@@ -5762,7 +5770,8 @@ void compact_step(uint64_t completed) {
                  (unsigned long long)(compact.moved_bytes >> 20), (unsigned long long)compact.passes,
                  (unsigned long long)compact.ignored, blocks, (unsigned long long)(freed >> 20),
                  (unsigned long long)(compact.all_freed >> 20));
-            compact.next_check = frame_no + std::max<uint64_t>(vram_compact::rest(compact.pressed), stalls ? 120ull << (2 * stalls) : 0);
+            compact.next_check = frame_no + std::max<uint64_t>(vram_compact::rest(compact.pressed),
+                                                               compact.stalls ? 120ull << (2 * compact.stalls) : 0);
         }
         return;   // (the images the GPU is done with are freed now, before the next pass opens)
     }
@@ -6315,7 +6324,7 @@ void texture_frame(uint64_t completed) {
             if (system_ram == 0) system_ram = 8ull << 30;  // 8 GB fallback
 
             // Reserve memory for non-texture usage:
-            // - Game's own allocations (~10 GB for Switch 2 games)
+            // - Game's own allocations (~10 GB for NS2 games)
             // - Render targets, buffers, pipelines (~3-4 GB)
             // - OS and other apps (~2-4 GB)
             // - Driver overhead
@@ -6379,7 +6388,15 @@ void texture_frame(uint64_t completed) {
     }
     const uint64_t pressure = by_blocks ? used : used - std::min(used, reclaim);
     pool_pressure = !known ? 0 : (used > allowed / 100 * 97) ? 2 : (pressure > allowed / 10 * 9) ? 1 : 0;   // (longshot #637)
+#ifdef __PROSPERO__
+    // (2026-12-07, PS5_COMPACT_PRESS) On PS5's unified memory RADV's `used > 90% of allowed` (~7.2 GB) is never reached
+    // because guest pages + CPU heap hold the other ~8 GB outside RADV's count. Drive compact.pressed from actual PS5
+    // direct-memory room (< reserve + band = 1,024 MiB) so compaction uses its 120-present (4 s) rest instead of 600 (20 s).
+    compact.pressed = (known && vram_compact::pressed(used, allowed)) ||
+                      hos_ps5_direct_room() < ps5_tex_reserve() + ps5_evict_band();
+#else
     compact.pressed = known && vram_compact::pressed(used, allowed);   // (longshot, RX_VK_COMPACT: by the driver's own count)
+#endif
     const uint64_t size_budget = budget;   // (the budget as a size, before the rules that take an excess off it: rule_target)
     if (known && pressure > allowed / 10 * 9) {
         const uint64_t over = pressure - allowed / 10 * 9;
@@ -7041,6 +7058,12 @@ void texture_frame(uint64_t completed) {
         if (by_hold && !overwritten && !obsolete) hold_live += tex->bytes + tex->pad;
     }
 #ifdef __PROSPERO__
+    // (2026-12-07, PS5_COMPACT_PRESS) A large budget purge while pressed or behind a load's dark screen (e.g. 242.log L7821:
+    // 1,478 textures retired under budget=0 before ZP2 ran) empties 16 MB texture blocks inside VMA; wake compaction once the
+    // dead list drains (~15 presents) so those blocks return to PS5 direct memory instead of stalling the new area below reserve.
+    if ((evict.size() >= 64 || pending_bytes >= (64ull << 20)) &&
+        (zone_dark_now || hos_ps5_direct_room() < ps5_tex_reserve() + ps5_evict_band()))
+        compact_wake_after_purge();
     if (zp_full_now) {   // (ZP2: every uploaded texture unused for zp_full_age presents, at once)
         std::unordered_set<Texture*> chosen;
         for (const Evict& e : evict) chosen.insert(e.tex);
@@ -7053,6 +7076,7 @@ void texture_frame(uint64_t completed) {
         }
         logf("vk: a load ended (%llu dark presents): %llu textures from before it let go at once (%llu MB), %llu MB free before (ZP2)",
              (unsigned long long)zone_event_run, (unsigned long long)n, (unsigned long long)(b >> 20), (unsigned long long)(hos_ps5_direct_room() >> 20));
+        if (n >= 16 || b >= (32ull << 20)) compact_wake_after_purge();
     }
     if (zp_now) {   // (ZP1: the last map's uploaded textures, unused since the new one began; oldest first)
         std::unordered_set<Texture*> chosen;
@@ -7106,11 +7130,13 @@ void texture_frame(uint64_t completed) {
         static uint64_t zp4_load = 0, zp4_n_done = 0, zp4_b_done = 0, zp4_room0 = 0;
         const uint64_t began = zone_dark_now ? frame_no - zone_dark_now : 0;
         if (zp4_load && (!zone_dark_now || began != zp4_load)) {   // (the load it worked in is over: its line)
-            if (zp4_n_done)
+            if (zp4_n_done) {
                 logf("vk: during a load: %llu textures unused since %llu presents before it let go (%llu MB); free memory %llu MB "
                      "then, %llu now (ZP4)", (unsigned long long)zp4_n_done, (unsigned long long)zp4_keep,
                      (unsigned long long)(zp4_b_done >> 20), (unsigned long long)(zp4_room0 >> 20),
                      (unsigned long long)(hos_ps5_direct_room() >> 20));
+                if (zp4_n_done >= 16 || zp4_b_done >= (32ull << 20)) compact_wake_after_purge();
+            }
             zp4_load = 0, zp4_n_done = zp4_b_done = 0;
         }
         if (zp4_now) {
@@ -7126,6 +7152,7 @@ void texture_frame(uint64_t completed) {
                 zp4_n_done++, zp4_b_done += tex->bytes + tex->pad;
                 n++;
             }
+            if (n >= 16) compact_wake_after_purge();
         }
     }
 #endif
@@ -7173,13 +7200,14 @@ void texture_frame(uint64_t completed) {
         if (!said) said = true, logf("vk: textures made small first come back at their own size %llu presents later on screen, calm or not "
                                      "(FT1, RX_VK_TEX_FIRST_SMALL_PATIENCE)", (unsigned long long)tp_patience);
     }
+    auto own_of = [](const Texture* tex) {   // (its own size, decoded)
+        return (uint64_t)tex->width * tex->height * 4 * 4 / 3 << (2 * std::min<uint32_t>(tex->skip, 8));
+    };
+    uint64_t tp_restored_bytes = 0;
     if (tp_budget() && (tp_settled || tp_patience) && hos_ps5_direct_room() > ps5_tex_reserve()) {
         static const uint64_t back = getenv("RX_VK_TEX_FIRST_SMALL_BACK_MB")
                                          ? (uint64_t)std::max(1, atoi(getenv("RX_VK_TEX_FIRST_SMALL_BACK_MB"))) << 20
                                          : tp_budget();
-        auto own_of = [](const Texture* tex) {   // (its own size, decoded)
-            return (uint64_t)tex->width * tex->height * 4 * 4 / 3 << (2 * std::min<uint32_t>(tex->skip, 8));
-        };
         std::vector<Texture*> seen;
         for (auto it = order.rbegin(); it != order.rend() && frame_no - it->first <= 2; ++it) {
             Texture* tex = it->second;
@@ -7203,18 +7231,59 @@ void texture_frame(uint64_t completed) {
             n++, bytes += own, tp_restored_n++;
             if (bytes >= back) break;
         }
+        tp_restored_bytes = bytes;
     }
-    if (hos_ps5_direct_room() > restore_room) {
+    // (2026-12-07, PS5_RESTORE_VISIBLE) Restore pressed textures on screen first (drawn in the last 2 presents), largest
+    // original size first, paced by a shared decoded byte cap (8 MB in the band, 12 MB above it, subtracting TP6's bytes
+    // this pass) and registered in tp_remaking so remakes don't bounce back into TP1's 128 px first_small cap (242.log:
+    // fixed restore_n=4 off-screen walk only restored 128/6,400 textures). Also allow 32/128 px aux maps to upgrade once
+    // to 512 px between restore_room and reserve+band (only skipping aux maps already >= 512 px to avoid AC1's loop).
+    const uint64_t restore_now = hos_ps5_direct_room();
+    if (restore_now > restore_room) {
+        const uint64_t band_top = ps5_tex_reserve() + ps5_evict_band();
+        auto can_restore = [&](const Texture* tex) {
+            if (!tex->pressed || tex->first_small || tex->gpu_written || tex->released || tex->last_value > completed)
+                return false;   // (TP6: first_small ones are TP's)
+            // (AC1: aux maps cap at 512 below reserve+band; skip only ones already >= 512 so crushed 32/128 px aux maps still upgrade to 512)
+            const bool color = tex->nvn_format >= 0x87 && tex->nvn_format <= 0x94;
+            if (!color && restore_now < band_top && std::max(tex->width, tex->height) >= 512u) return false;
+            if (std::any_of(evict.begin(), evict.end(), [&](const Evict& e) { return e.tex == tex; })) return false;
+            return true;
+        };
+        auto mark_remaking = [&](const Texture* tex) {
+            if (!tp_budget()) return;
+            std::lock_guard lk(tp_mu);
+            tp_remaking[tex->gpu] = tex->guest_size;
+            if (tp_remaking.size() > 4096) tp_remaking.clear();
+        };
+        std::vector<Texture*> on_screen;
+        for (auto it = order.rbegin(); it != order.rend() && frame_no - it->first <= 2; ++it)
+            if (can_restore(it->second)) on_screen.push_back(it->second);
+        std::sort(on_screen.begin(), on_screen.end(), [&](const Texture* x, const Texture* y) { return own_of(x) > own_of(y); });
+        const uint64_t back_cap = restore_now >= band_top ? (12ull << 20) : (8ull << 20);
+        const uint64_t avail_cap = back_cap > tp_restored_bytes ? back_cap - tp_restored_bytes : 0;
+        const int max_vis = std::max(restore_n, restore_now >= band_top ? 24 : 16);
         int n = 0;
-        for (auto it = order.rbegin(); it != order.rend() && n < restore_n; ++it) {
-            Texture* tex = it->second;
-            if (!tex->pressed || tex->first_small || tex->gpu_written || tex->released || tex->last_value > completed) continue;   // (TP6: first_small ones are TP's)
-            // (AC1: an aux map is made whole only over the band too, or it would be made again at 512 at once, and again)
-            if (!(tex->nvn_format >= 0x87 && tex->nvn_format <= 0x94) && hos_ps5_direct_room() < ps5_tex_reserve() + ps5_evict_band())
-                continue;
-            if (std::any_of(evict.begin(), evict.end(), [&](const Evict& e) { return e.tex == tex; })) continue;
-            evict.push_back({tex, false, false, false});
-            n++, ps5_restored_n++;
+        uint64_t bytes = 0;
+        if (avail_cap) {
+            for (Texture* tex : on_screen) {
+                if (n >= max_vis) break;
+                const uint64_t own = own_of(tex);
+                if (n && bytes + own > avail_cap) continue;
+                mark_remaking(tex);
+                evict.push_back({tex, false, false, false});
+                n++, bytes += own, ps5_restored_n++;
+                if (bytes >= avail_cap) break;
+            }
+        }
+        if (!n) {
+            for (auto it = order.rbegin(); it != order.rend() && n < restore_n; ++it) {
+                Texture* tex = it->second;
+                if (!can_restore(tex)) continue;
+                mark_remaking(tex);
+                evict.push_back({tex, false, false, false});
+                n++, ps5_restored_n++;
+            }
         }
     }
 #endif
@@ -7389,7 +7458,7 @@ bool texels_fit(const nvn_tex* t, const NVNcopyRegion* r, uint64_t row, uint64_t
            !__builtin_add_overflow(n, w * bpb, &n) && n <= avail;
 }
 
-/// ReadTexels / WriteTexels: the CPU's copy of a region in guest memory (block linear, the Switch 2 GOB swizzle).
+/// ReadTexels / WriteTexels: the CPU's copy of a region in guest memory (block linear, the NS2 GOB swizzle).
 /// A write also stamps the pages, so the image is uploaded again; a texture the GPU wrote is read from guest memory
 /// as it is (its newest texels are in the image: not yet read back).
 void texture_read_texels(const nvn_tex* t, unsigned level, unsigned layer0, const NVNcopyRegion* r, uint8_t* data,

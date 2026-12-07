@@ -1,16 +1,16 @@
 // (longshot) A reactive mask for the temporal upscalers, NVIDIA DLSS (vk_dlss.cpp) and AMD FSR 3.1 (vk_fsr3.cpp), not yet
-// AMD FSR 4 (vk_fsr4.cpp takes none: it runs as it does without RX_VK_REACTIVE): where the scene's transparent draws
+// AMD FSR 4 (vk_fsr4.cpp takes none: it runs as it does without RX_VK_REACTIVE): where the scene's 3D transparent draws
 // (water, smoke, fire, glows) changed it. They write no depth and have no motion of their own,
 // so an upscaler takes them for the surface behind and smears or ghosts them; where the mask is set it leans on this frame
 // and not on its history.
 //
-// The game does not say which draws they are. vk_draw.cpp's draw tells them by their state (reactive_policy.h) and has the
-// scene's colour copied before them (copy_scene); at the upscale, what the scene's target holds now is compared with
-// that copy (shaders/reactive_mask.comp), and the difference is the mask.
+// Each run of depth-tested non-depth-writing blended draws copies the scene before it starts (begin_run) and max-accumulates
+// its diff into the single R8 mask right before any opaque or full-screen non-depth-tested fog/post draw (end_run) or at
+// upscale time (mask). That captures every transparent run (including early water runs) while excluding opaque passes and
+// full-screen volumetric fog/haze that would otherwise cause distant sunlit geometry to sizzle.
 //
-// Off unless RX_VK_REACTIVE=1: which draws are the transparent ones is a guess from their state, and it is not yet checked
-// in the game. RX_VK_REACTIVE_SCALE (1) multiplies the mask, RX_VK_REACTIVE_MAX (0.9) limits it, RX_VK_REACTIVE_DEBUG=1
-// shows it in the picture (magenta where it is set).
+// RX_VK_REACTIVE=0/1 overrides the live menu toggle. RX_VK_REACTIVE_THRESH (0.008), RX_VK_REACTIVE_SCALE (1.0),
+// RX_VK_REACTIVE_MAX (0.9), RX_VK_REACTIVE_DEBUG=1 (magenta overlay).
 #pragma once
 
 #include <cstdint>
@@ -31,17 +31,24 @@ struct Mask {
     uint32_t image_width = 0, image_height = 0;
 };
 
-/// RX_VK_REACTIVE=1, and the device can make the mask
+/// Reactive mask enabled (menu toggle / RX_VK_REACTIVE) and supported on this device
 bool wanted();
 
-/// Before a transparent draw into the scene's colour target (reactive_policy.h says which): its level's colour as it is
-/// now, copied aside. Called outside a pass. False when it is not a target this can copy (the reason is logged once)
-bool copy_scene(VkCommandBuffer cmd, Texture* color, uint32_t level, uint32_t layer, uint32_t width, uint32_t height);
+/// Lock-free check: true when a transparent run is currently open and waiting to be closed
+bool run_open();
 
-/// At the upscale: the mask of this frame's copy against the scene's target as it is now, width x height in an image of
-/// image_width x image_height (DLSS's inputs are larger than the scene). `color` is the upscaler's RGBA16F colour input,
-/// a storage image of at least that size, written only by RX_VK_REACTIVE_DEBUG. False when there is no mask this frame:
-/// nothing transparent was drawn, or the scene's target is not the one copied (the upscaler then runs without one)
+/// True when a transparent run is currently open on `color` specifically
+bool run_open_on(const Texture* color);
+
+/// Begin a new run of 3D transparent draws into `color`: copies `color` aside into `opaque`. Called outside a pass.
+bool begin_run(VkCommandBuffer cmd, Texture* color, uint32_t level, uint32_t layer, uint32_t width, uint32_t height);
+
+/// Close the currently open transparent run (before an opaque or full-screen fog/post draw, or target switch):
+/// dispatches reactive_mask.comp to write/max-accumulate the run's diff into `mask`. Called outside a pass.
+void end_run(VkCommandBuffer cmd);
+
+/// At the upscale: finishes any still-open run and returns this frame's accumulated mask.
+/// `color` is the upscaler's RGBA16F colour input, written only when RX_VK_REACTIVE_DEBUG=1.
 bool mask(VkCommandBuffer cmd, uint32_t width, uint32_t height, uint32_t image_width, uint32_t image_height,
           VkImageView color, Mask& out);
 

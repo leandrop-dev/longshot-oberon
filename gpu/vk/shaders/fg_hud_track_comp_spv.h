@@ -1,4 +1,4 @@
-	// 1115.1.0
+	// fg_hud_track.comp, compiled with Glslang Version: 11:16.2.0
 	 #pragma once
 const uint32_t FG_HUD_TRACK_COMP_SPV[] = {
 	0x07230203,0x00010000,0x0008000b,0x000006aa,0x00000000,0x00020011,0x00000001,0x0006000b,

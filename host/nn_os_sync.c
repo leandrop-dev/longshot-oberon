@@ -1530,7 +1530,7 @@ HLE(_ZN2nn2os22TryReceiveMessageQueueEPmPNS0_16MessageQueueTypeE) {
     if (ok) G64(ARG(0)) = v;
     RET(ok);
 }
-/* ReleaseSemaphore(SemaphoreType*): the Switch 2 SDK's form without a count */
+/* ReleaseSemaphore(SemaphoreType*): the NS2 SDK's form without a count */
 HLE(_ZN2nn2os16ReleaseSemaphoreEPNS0_13SemaphoreTypeE) { sema_release(obj(ARG(0), K_SEMA), 1); }
 HLE(_ZN2nn2os19TryAcquireSemaphoreEPNS0_13SemaphoreTypeE) {
     Obj *s = obj(ARG(0), K_SEMA);

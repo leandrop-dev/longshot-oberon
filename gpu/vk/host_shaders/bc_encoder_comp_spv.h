@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
 // NOT a Nintendo file, and nothing in it comes from the game. This is SPIR-V compiled from bc_encoder.comp, beside this
-// file: the compute shader src/video_core/host_shaders/bc_encoder.comp of Eglantine, the Switch 2 fork of the emulator
+// file: the compute shader src/video_core/host_shaders/bc_encoder.comp of Eglantine, the NS2 fork of the emulator
 // Eden (https://github.com/Eglantine-Community/Eglantine, branch nx2), written for Eglantine by Takoroka (0d5534a288,
 // 2026-10-29). It carries that file's copyright and license notices above; see README.md, "License".
 // The BC1/BC3 encoder. The Vulkan back end runs it to re-encode big decoded ASTC textures as BC3, a quarter of RGBA8's

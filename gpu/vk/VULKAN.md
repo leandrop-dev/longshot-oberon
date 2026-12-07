@@ -121,7 +121,7 @@ Designed after totk-pc-recomp's runtime/vk_*.c (MIT) and Eden's renderer_vulkan,
   layer; 3D slices through `2D_ARRAY_COMPATIBLE`), storage. Uploaded at first use and again when the CPU wrote the
   storage (page write generations, `vk_memory.cpp`, from the host's soft write watch); not once the GPU wrote the
   image, unless the texture was finalized since. ASTC is decoded on the GPU by Eden's `astc_decoder.comp`
-  (`host_shaders/`, with the Switch 2 tiling), straight from the block-linear storage; other formats are unswizzled
+  (`host_shaders/`, with the NS2 tiling), straight from the block-linear storage; other formats are unswizzled
   on the CPU into the staging memory. Huge textures leave out top levels (`RX_VK_TEX_MAX_DIM` 2048,
   `RX_VK_TEX_MAX_MB` 512: the terrain arrays are 8192 x 8192 x 68 ASTC, 24 GB as RGBA8). New images are cleared.
   An LRU budget (`RX_VK_VRAM_MB`, 4096, less when `VK_EXT_memory_budget` says the process is near its share).

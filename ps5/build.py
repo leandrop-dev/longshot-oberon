@@ -47,14 +47,6 @@ OUT = os.path.join(ROOT, "work", "ps5")
 HOST, POSIX, PS5 = (os.path.join(ROOT, "host", d) for d in ("", "posix", "ps5"))
 VK = os.path.join(ROOT, "gpu", "vk")
 OPUS = os.path.join(ROOT, "third_party", "opus")
-# PS5_MihawkGen (github.com/mihawk-99/PS5_MihawkGen, GPL-3.0-or-later), checked out beside this repository: its generator
-# (framegen/src) is compiled in and its trained network goes beside the game, as PS5_RetroArch's build has them. Absent:
-# the renderer's own frame interpolation.
-MIHAWKGEN = os.environ.get("PS5_MIHAWKGEN", os.path.join(ROOT, "..", "PS5_MihawkGen"))
-MIHAWKGEN_SOURCES = [os.path.join(MIHAWKGEN, "framegen", "src", n + ".cpp")
-                     for n in ("fg_common", "fg_vulkan", "fg_neural", "fg_splat")]
-MIHAWKGEN_NETWORK = os.path.join(MIHAWKGEN, "framegen", "models", "network.fgw")
-HAS_MIHAWKGEN = all(os.path.exists(f) for f in MIHAWKGEN_SOURCES + [MIHAWKGEN_NETWORK])
 
 # The guest window at 64 GiB (host/ps5/win32_ps5.h); Zen 2; the SDK wrapper adds the console's target and its
 # required flags (PS5_Vulkan tooling/prospero-clang18). Frame pointers: console backtraces walk them.
@@ -113,7 +105,7 @@ def cc_wrapper(cxx=False):
 # same drive) keeps every object it compiled. The longest first: deps/ sits inside the tree
 # (each as given and as the system resolves it: a folder reached through a link has two spellings, and both can turn up)
 _PLACES = sorted({(spell(p), name) for p, name in (
-    (DEPS, "<deps>"), (SDK, "<sdk>"), (VULKAN, "<vulkan>"), (MIHAWKGEN, "<mihawkgen>"), (kit.WORK, "<work>"),
+    (DEPS, "<deps>"), (SDK, "<sdk>"), (VULKAN, "<vulkan>"), (kit.WORK, "<work>"),
     (ROOT, "<root>")) + (((os.path.dirname(DEPS), "<root>"),) if os.path.basename(DEPS.rstrip("/")) == "deps" else ())
     for spell in (os.path.abspath, os.path.realpath)}, key=lambda pn: -len(pn[0]))   # (build.sh's deps/ is in the tree)
 
@@ -290,7 +282,7 @@ def jobs_for(rt64, gen_dir):
                          "-DPS5_VK_PROFILE_SHA1=" + hashlib.sha1(fh.read()).hexdigest()[:16]]
         print("ps5: the renderer built with the profile %s" % vk_pgo, flush=True)
     # (2026-11-23, PS5_VK_LTO=thin) ThinLTO for the renderer's own files, the same set as the profile's (not Eden's recompiler,
-    # sirit, Dear ImGui or MihawkGen): their objects are LLVM bitcode, optimised together at the link, so the replay's small calls
+    # sirit or Dear ImGui): their objects are LLVM bitcode, optimised together at the link, so the replay's small calls
     # across files (vk_bank.cpp's slot versions, vk_shader.cpp's constant words: stamped, their source is not touched) can be
     # inlined. With PS5_VK_PGO=<.profdata> the link knows which of those calls are hot. Not set: the build as it was, the same
     # object keys. The link's side (the jobs, the cache, the native TLS kept): main(), below
@@ -305,17 +297,9 @@ def jobs_for(rt64, gen_dir):
         lib = os.path.relpath(s, VK).split(os.sep)[0] in ("eden", "sirit")
         fl = vfl + ([] if lib else vk_pgo_fl + vk_lto_fl) + ([shader_stamp] if os.path.basename(s) == "vk_shader.cpp" else []) + \
             ([stamp] if os.path.basename(s) == "vk_menu.cpp" else []) + \
-            (imgui_fl if os.path.basename(s) in ("vk_imgui.cpp", "vk_menu.cpp") else []) + \
-            (["-DHOOKSHOT_MIHAWKGEN", "-I" + os.path.join(MIHAWKGEN, "framegen", "include")]
-             if HAS_MIHAWKGEN and os.path.basename(s) == "vk_framegen.cpp" else [])
+            (imgui_fl if os.path.basename(s) in ("vk_imgui.cpp", "vk_menu.cpp") else [])
         out.append((s, os.path.join(OUT, "obj", "vk_" + rel + ".o"), fl,
                     lib_digest if lib else vk_digest + (imgui_digest if os.path.basename(s) in ("vk_imgui.cpp", "vk_menu.cpp") else "")))
-    if HAS_MIHAWKGEN:   # (its Vulkan calls through the back end's loaded pointers: vk_loader.h, as every unit of gpu/vk)
-        mfl = vfl + ["-include", in_tree(os.path.join(VK, "vk_loader.h")), "-I" + os.path.join(MIHAWKGEN, "framegen", "include"),
-                     "-I" + os.path.join(MIHAWKGEN, "framegen", "src")]
-        mdigest = tree_digest(os.path.join(MIHAWKGEN, "framegen")) + vk_digest
-        for s in MIHAWKGEN_SOURCES:
-            out.append((s, os.path.join(OUT, "obj", "mihawkgen_" + os.path.basename(s)[:-4] + ".o"), mfl, mdigest))
     return out
 
 
@@ -492,17 +476,7 @@ def main():
         print("ps5: ThinLTO at the link (%s)" % extra, flush=True)
     link_cmd = ([sys.executable, "-I", os.path.join(ROOT, "ps5", "tools", "link.py")] if os.name == "nt" else   # (WB1: link.sh's port)
                 ["bash", os.path.join(ROOT, "ps5", "tools", "link.sh")])
-    linked = subprocess.run(link_cmd + [OUT, os.path.join(kit.WORK, "sa", "image", "image.bin")], env=env).returncode
-    if not linked and HAS_MIHAWKGEN:   # (the network beside the game: /app0/framegen/network.fgw, vk_framegen.cpp)
-        title_id = json.load(open(os.path.join(ROOT, "ps5", "sce_sys", "param.json")))["titleId"]
-        os.makedirs(os.path.join(ROOT, "dist", title_id, "framegen"), exist_ok=True)
-        shutil.copy(MIHAWKGEN_NETWORK, os.path.join(ROOT, "dist", title_id, "framegen", "network.fgw"))
-        try:   # (2026-11-27: git is not needed to build: on a PC without it the revision is just not named)
-            rev = subprocess.run(["git", "-C", MIHAWKGEN, "rev-parse", "--short", "HEAD"], capture_output=True, text=True).stdout.strip()
-        except OSError:
-            rev = ""
-        print("ps5: frame generation by PS5_MihawkGen (%s)" % (rev or "no revision"), flush=True)
-    return linked
+    return subprocess.run(link_cmd + [OUT, os.path.join(kit.WORK, "sa", "image", "image.bin")], env=env).returncode
 
 
 if __name__ == "__main__":

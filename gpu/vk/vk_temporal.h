@@ -57,12 +57,30 @@ struct SkinnedDraw {
     uint64_t bones = 0, bones_size = 0;   // (the palette: 3 x 4 row-major matrices, model space to the camera's world)
     uint64_t object = 0, object_size = 0; // (the object's buffer: its origin at 0x40)
     uint64_t program = 0;
+    bool blended = false;                 // (2026-12-07, G10: alpha-blended skinned draw, e.g. faded Link in crawlspaces)
 };
 void temporal_note_skinned_draw(const SkinnedDraw& k);
 /// (2026-12-02, ACT6) A 0-bone rigid indexed triangle draw into a scene-sized target (held rocks/pots, crates, doors,
 /// moving platforms): tracked separately from s.skins, static scenery filtered out bit-for-bit on the CPU, and only
 /// moving rigid objects emit actor motion draws with dlss_actor::kRigid.
 void temporal_note_rigid_draw(const SkinnedDraw& k);
+
+/// (2026-12-07, G1/G11, RX_VK_DLSS_PARTICLES=1) An nn::vfx (c13+c14) particle draw into the scene target (Poe souls,
+/// Navi halo, torch flames, falling leaves). Tracked by (program, pidx, spawn_time) and stamped into motion + depth.
+struct PtclDraw {
+    const Texture* depth = nullptr;
+    uint64_t program = 0;
+    uint64_t c14 = 0, c14_size = 0;
+    uint64_t ssbo1 = 0, ssbo1_size = 0;
+    uint64_t ssbo2 = 0, ssbo2_size = 0;
+    int instances = 0;
+    bool additive = false;
+    bool use_ssbo_mat = false;   // (2026-12-07, G1/G11: FOLLOW_TYPE_NONE shaders (cb=0xe001, e.g. Poe souls) use ssbo1+0x10..0x3F)
+};
+void temporal_note_ptcl_draw(const PtclDraw& pd);
+/// Snapshots scene color once per frame before the first nn::vfx particle draw so ptcl_motion.comp stamps ONLY
+/// pixels visibly modified by particles (delta = |post - pre|), preventing any halo/blob smear over Link or scenery.
+void temporal_ptcl_before(VkCommandBuffer cmd, Texture* color0, uint32_t level, uint32_t layer, void (*end_pass_fn)(VkCommandBuffer));
 
 /// (2026-12-03, LENS_FG1) Snapshots the scene target immediately before and after OoT's Lens of Truth eye pass
 /// (0xd547af983903a518) so temporal_upscale can stamp zero motion and near-plane depth on the purple eye ring &

@@ -91,6 +91,10 @@
 #include "shaders/mblur_comp_spv.h"
 #define HAVE_MBLUR 1
 #endif
+#if __has_include("shaders/ptcl_motion_comp_spv.h")   // (2026-12-07, G1/G11: made from shaders/ptcl_motion.comp by glslangValidator -V)
+#include "shaders/ptcl_motion_comp_spv.h"
+#define HAVE_PTCL_MOTION 1
+#endif
 #ifdef __PROSPERO__
 extern "C" uint64_t hos_ps5_direct_room(void);   // (MB1's memory guard: host/ps5/win32_ps5.c, the title's free direct memory)
 #endif
@@ -250,6 +254,9 @@ struct State {
     float last_jitter[2]{};   // (its camera's jitter: the frame before's, for the next one)
     float last_vp[16]{};      // (its camera's view-projection: the frame before's)
     float last_proj[16]{};    // (2026-12-03, CAM_CUT1: the frame before's unjittered projection, for cut/FOV detection)
+    dlss_math::SmartCamState smart_cam{};   // (2026-12-07, CAM_CUT2: RX_VK_CAM_CUT_SMART=1)
+    bool faded_near_actor = false;          // (2026-12-07, G10: RX_VK_DLSS_FADED_LINK=1)
+    bool faded_near_told = false;
     TemporalJitter jitter;    // (one completed scene size, sequence and frame)
     std::unordered_map<VkImage, VkImageView> depth_views;
     uint64_t depth_views_gen = 0;
@@ -376,6 +383,26 @@ struct State {
     int upload_at = 0;
     Upload pose_stages[6];      // (the poses read at the draws, staged for their copy into the pose buffer: a ring as the cameras')
     int pose_stage_at = 0;
+    // (2026-12-07, G1/G11, RX_VK_DLSS_PARTICLES=1) nn::vfx particle tracking and tile-culled GPU motion+depth pass.
+    struct Ptcl {
+        const Texture* depth = nullptr;
+        uint64_t uid = 0;
+        float pos[3]{};
+        float rx = 0.0f, ry = 0.0f;
+        bool additive = false;
+    };
+    std::vector<Ptcl> ptcls, prev_ptcls;
+    uint64_t ptcls_frame = 0, prev_ptcls_frame = 0;
+    VkDescriptorSetLayout ptcl_set = VK_NULL_HANDLE;
+    VkPipelineLayout ptcl_layout = VK_NULL_HANDLE;
+    VkPipeline ptcl_pipe = VK_NULL_HANDLE;
+    bool ptcl_tried = false, ptcl_told = false;
+    Image ptcl_pre;
+    const Texture* ptcl_pre_tex = nullptr;
+    uint64_t ptcl_pre_frame = 0;
+    Upload ptcl_bufs[6];
+    int ptcl_buf_at = 0;
+    uint64_t ptcl_retry_at = 0;
     uint64_t actor_draws = 0, actor_frames = 0, actor_skipped = 0, actor_still_skipped = 0;
     uint64_t actor_rigid_draws = 0, actor_rigid_still = 0;
     // (since the last status line: the poses taken as their draws read them, and those copied from the game's memory at the
@@ -569,6 +596,22 @@ bool make_lens_pipeline() {
     return make_pipeline(BUILTIN_SPV_ARGS(LENS_MASK_COMP_SPV), types, 4, 16, s.lens_set, s.lens_layout, s.lens_pipe);
 }
 
+bool make_ptcl_pipeline() {
+#ifdef HAVE_PTCL_MOTION
+    State& s = st();
+    if (s.ptcl_pipe) return true;
+    if (s.ptcl_tried) return false;
+    s.ptcl_tried = true;
+    if (!dev.push_descriptor || !vkCmdPushDescriptorSetKHR) return false;
+    const VkDescriptorType types[5] = {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                                       VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+                                       VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER};
+    return make_pipeline(BUILTIN_SPV_ARGS(PTCL_MOTION_COMP_SPV), types, 5, 16, s.ptcl_set, s.ptcl_layout, s.ptcl_pipe);
+#else
+    return false;
+#endif
+}
+
 /// (2026-11-23, after ProjectReLink 0.7.9.3) The upscaler's sharpening, on the 3D alone: shaders/up_sharpen.comp writes the
 /// picture into the game's output as dlss_out.comp does, sharpened first, before the game draws its HUD over it. FSR 3.1's and
 /// DLSS's pictures are softer than the game's own network's, and the Sharpness row sharpened after the HUD, its text and icons
@@ -577,11 +620,13 @@ bool make_lens_pipeline() {
 /// past its neighbours' range it may go (ReLink's kSharpenGain and kSharpenOver). The plain picture only: the game's native HDR
 /// pair and the RGBA16F picture keep their passes
 int up_sharpen_pct() {
-    static const int v = [] {
+    static const int env_v = [] {
         const char* e = getenv("RX_VK_UP_SHARPEN");
-        return e && *e ? std::clamp(atoi(e), 0, 100) : 40;
+        return e && *e ? std::clamp(atoi(e), 0, 100) : -1;
     }();
-    return v;
+    // (2026-12-07) When RX_VK_UP_SHARPEN is unset, follow opts.sharpness live from longshot_options.ini / the in-game
+    // Sharpness slider so pre-HUD 3D sharpening is controlled cleanly by the menu/ini without HUD halos.
+    return env_v >= 0 ? env_v : std::clamp(opts.sharpness, 0, 100);
 }
 std::atomic<uint64_t> up_sharpened_at{0};   // (texture_frame_no + 1 of the last frame sharpened here; 0: none yet)
 bool make_sharp_pipeline() {
@@ -886,9 +931,10 @@ constexpr uint64_t kPoseBytes = 4 << 20;   // (a pose buffer: 280 bones of 48 by
 /// else copied on the GPU from where the game has it, goes into this frame's pose buffer, for this frame and the next.
 /// before: the frame before's camera without its jitter. history:
 /// the engine has the frame before. Returns the draws drawn
-int actor_motion(VkCommandBuffer cmd, const Camera& cam, const float* before, uint32_t rw, uint32_t rh, VkImageView dview,
-                 bool history) {
+int actor_motion(VkCommandBuffer cmd, const Camera& cam, const float* projection, const float* before, uint32_t rw, uint32_t rh,
+                 VkImageView dview, bool history) {
     State& s = st();
+    s.faded_near_actor = false;
     struct Timed {
         State& s;
         int64_t t0 = prof_now();
@@ -1000,11 +1046,33 @@ int actor_motion(VkCommandBuffer cmd, const Camera& cam, const float* before, ui
         }
     auto& places = s.scratch_places;
     places.assign(skins.size() * 3, 0.0f);
+    // (2026-12-07, G10, RX_VK_DLSS_FADED_LINK=1) Detect near-camera alpha-blended skinned actors (faded Link in crawlspaces)
+    // so FSR 3.1 FI engages full FI_NEAR_GUARD / FI_OF_GUARD only on faded crawlspace frames while keeping G9 crisp on opaque Link.
+    static const bool faded_link_on = env_switch("RX_VK_DLSS_FADED_LINK") != 0;
+    float cam_pos[3]{}, cam_fwd[3]{};
+    bool have_cam_pos = false;
+    if (faded_link_on && projection) {
+        float cur_unjit[16];
+        std::memcpy(cur_unjit, cam.current, sizeof cur_unjit);
+        dlss_math::unjitter(cur_unjit, cam.jitter);
+        have_cam_pos = dlss_math::extract_camera_pose(cur_unjit, projection, cam_pos, cam_fwd);
+    }
     for (size_t i = 0; i < skins.size(); i++) {
         const State::Skin& k = skins[i];
         if (k.k.depth != cam.depth || !read_at_draw(k)) continue;
         float* place = &places[i * 3];
         dlss_actor::place_of(s.pose_bytes.data() + k.pose, k.nbones, place);
+        if (have_cam_pos && k.k.blended) {
+            const float dx = place[0] - cam_pos[0], dy = place[1] - cam_pos[1], dz = place[2] - cam_pos[2];
+            if (dx * dx + dy * dy + dz * dz < 1.8f * 1.8f) {
+                s.faded_near_actor = true;
+                if (!s.faded_near_told) {
+                    s.faded_near_told = true;
+                    logf("vk: actor motion: detected near-camera blended skinned actor (dist %.2f m, prog %016llx; G10, RX_VK_DLSS_FADED_LINK=1)",
+                         std::sqrt(dx * dx + dy * dy + dz * dz), (unsigned long long)k.k.program);
+                }
+            }
+        }
         State::ActorCopies& c = models[k.key >> 8];
         c.now.push_back({{place[0], place[1], place[2]}, (int)(k.key & 0xff)});
         c.skin.push_back(i);
@@ -1480,6 +1548,150 @@ int actor_motion(VkCommandBuffer cmd, const Camera& cam, const float* before, ui
     return (int)draws.size();
 }
 
+/// (2026-12-07, G1/G11, RX_VK_DLSS_PARTICLES=1) Pairs this frame's nn::vfx (c13+c14) scene particles against the previous
+/// frame's by persistent (program, pidx, spawn_time) ID + world proximity, projects screen ellipses + motion vectors + raw
+/// depths, and dispatches tile-culled ptcl_motion.comp to stamp true 60 fps particle motion & depth.
+int ptcl_motion(VkCommandBuffer cmd, const Camera& cam, const float* projection, const float* before, uint32_t rw, uint32_t rh,
+                const Texture* in, VkImageView in_view, bool history, bool fsr_flip) {
+    static const bool on = env_switch("RX_VK_DLSS_PARTICLES") > 0;
+    if (!on) return 0;
+    State& s = st();
+    const uint64_t now = texture_frame_no();
+    std::vector<State::Ptcl> cur = std::move(s.ptcls);
+    s.ptcls.clear();
+    struct PtclKeep {
+        State& s;
+        std::vector<State::Ptcl>& v;
+        uint64_t frame;
+        ~PtclKeep() {
+            s.prev_ptcls.swap(v);
+            s.prev_ptcls_frame = frame;
+            if (s.ptcls.empty() && s.ptcls.capacity() < v.capacity()) v.clear(), s.ptcls.swap(v);
+        }
+    } keep{s, cur, now};
+    if (!history || cur.empty() || !projection || !in || !in_view) return 0;
+    if (s.ptcl_pre_frame != now || s.ptcl_pre_tex != in || !s.ptcl_pre.view || s.ptcl_pre.width != rw || s.ptcl_pre.height != rh) {
+        static bool mismatch_told = false;
+        if (!mismatch_told && env_switch("RX_VK_FG_FX_LOG") > 0) {
+            mismatch_told = true;
+            logf("vk: ptcl-diag pre-snapshot skip (pre_frame=%llu now=%llu same_tex=%d pre=%ux%u rw=%ux%u)",
+                 (unsigned long long)s.ptcl_pre_frame, (unsigned long long)now, s.ptcl_pre_tex == in ? 1 : 0,
+                 s.ptcl_pre.width, s.ptcl_pre.height, rw, rh);
+        }
+        return 0;
+    }
+    if (now < s.ptcl_retry_at || !make_ptcl_pipeline()) return 0;
+    struct PtclGpu {
+        float cx, cy, inv_rx, inv_ry;
+        float x0, y0, x1, y1;
+        float mvx, mvy, z_raw, flags;
+    };
+    static_assert(sizeof(PtclGpu) == 48, "ptcl_motion.comp PtclItem size");
+    constexpr uint32_t kMaxGpuPtcls = 128;
+    const auto mul4 = [](const float m[16], const float p[3], float out[4]) {
+        for (int r = 0; r < 4; r++)
+            out[r] = m[r * 4 + 0] * p[0] + m[r * 4 + 1] * p[1] + m[r * 4 + 2] * p[2] + m[r * 4 + 3];
+    };
+    const bool have_prev = !s.prev_ptcls.empty() && s.prev_ptcls_frame == s.last_frame;
+    std::vector<char> prev_used(have_prev ? s.prev_ptcls.size() : 0, 0);
+    std::vector<PtclGpu> items;
+    items.reserve(std::min<size_t>(cur.size(), kMaxGpuPtcls));
+    // Pixel-exact delta = |post - pre| masks out all unmodified background/Link pixels, so a 12% height bounding ellipse
+    // cleanly encloses Poe souls, Navi wings, and Kokiri sprites without ever smearing non-particle pixels.
+    const float max_rad = 0.12f * (float)rh;
+    const float proj_x = std::fabs(projection[0]), proj_y = std::fabs(projection[5]);
+    size_t matched = 0;
+    for (const State::Ptcl& p : cur) {
+        if (items.size() >= kMaxGpuPtcls) break;
+        if (p.depth != cam.depth) continue;
+        // Match nearest previous particle with identical persistent (program, pidx, spawn_time) ID within 2.0 world units.
+        // Newly-spawned / unmatched particles fall back to static-world reprojection at their true 3D depth so spinning the
+        // camera around short-lived flames/Poes/sprites still uses exact foreground depth parallax instead of background depth.
+        int best_j = -1;
+        float best_d2 = 4.0f;
+        if (have_prev) {
+            for (size_t j = 0; j < s.prev_ptcls.size(); j++) {
+                if (prev_used[j] || s.prev_ptcls[j].uid != p.uid) continue;
+                const float dx = p.pos[0] - s.prev_ptcls[j].pos[0];
+                const float dy = p.pos[1] - s.prev_ptcls[j].pos[1];
+                const float dz = p.pos[2] - s.prev_ptcls[j].pos[2];
+                const float d2 = dx * dx + dy * dy + dz * dz;
+                if (d2 <= best_d2) best_d2 = d2, best_j = (int)j;
+            }
+        }
+        const float* prev_pos = p.pos;
+        if (best_j >= 0) {
+            prev_used[(size_t)best_j] = 1;
+            prev_pos = s.prev_ptcls[(size_t)best_j].pos;
+            matched++;
+        }
+        float c_now[4], c_prev[4];
+        mul4(cam.current, p.pos, c_now);
+        mul4(before, prev_pos, c_prev);
+        if (!(c_now[3] > 0.1f) || !(c_prev[3] > 0.1f)) continue;
+        const float nx = c_now[0] / c_now[3], ny = c_now[1] / c_now[3], nz = c_now[2] / c_now[3];
+        if (!std::isfinite(nx) || !std::isfinite(ny) || !std::isfinite(nz) || std::fabs(nx) > 1.25f || std::fabs(ny) > 1.25f)
+            continue;
+        const float z_raw = nz * 0.5f + 0.5f;
+        if (!(z_raw >= 0.0f && z_raw <= 1.0f)) continue;
+        const float cx = (nx * 0.5f + 0.5f) * (float)rw;
+        const float cy = (0.5f - ny * 0.5f) * (float)rh;
+        const float rx_px = std::clamp(p.rx * proj_x / c_now[3] * 0.5f * (float)rw, 2.0f, max_rad);
+        const float ry_px = std::clamp(p.ry * proj_y / c_now[3] * 0.5f * (float)rh, 2.0f, max_rad);
+        const float now_x = nx - cam.jitter[0], now_y = ny - cam.jitter[1];
+        const float then_x = c_prev[0] / c_prev[3], then_y = c_prev[1] / c_prev[3];
+        const float mvx = (then_x - now_x) * 0.5f * (float)rw;
+        const float mvy = (now_y - then_y) * 0.5f * (float)rh;
+        if (!std::isfinite(mvx) || !std::isfinite(mvy) || std::fabs(mvx) >= 16384.0f || std::fabs(mvy) >= 16384.0f) continue;
+        PtclGpu g{};
+        g.cx = cx, g.cy = cy, g.inv_rx = 1.0f / rx_px, g.inv_ry = 1.0f / ry_px;
+        g.x0 = cx - rx_px, g.y0 = cy - ry_px, g.x1 = cx + rx_px, g.y1 = cy + ry_px;
+        g.mvx = mvx, g.mvy = mvy, g.z_raw = z_raw, g.flags = p.additive ? 1.0f : 0.0f;
+        items.push_back(g);
+    }
+    if (items.empty()) return 0;
+    State::Upload& u = s.ptcl_bufs[s.ptcl_buf_at];
+    s.ptcl_buf_at = (s.ptcl_buf_at + 1) % (int)(sizeof s.ptcl_bufs / sizeof s.ptcl_bufs[0]);
+    const VkDeviceSize bytes = (VkDeviceSize)kMaxGpuPtcls * sizeof(PtclGpu);
+    if (!u.buffer) {
+        if (!mblur_room()) {
+            s.ptcl_retry_at = now + 600;
+            return 0;
+        }
+        if (!create_buffer_cached(bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, u.buffer, u.memory, &u.map)) return u = {}, 0;
+    }
+    const size_t copy_bytes = items.size() * sizeof(PtclGpu);
+    std::memcpy(u.map, items.data(), copy_bytes);
+    flush_mapped(u.memory, copy_bytes);
+    const struct { int32_t size[2]; uint32_t count; int32_t flip; } ppc{
+        {(int32_t)rw, (int32_t)rh}, (uint32_t)items.size(), fsr_flip ? 1 : 0};
+    const VkDescriptorBufferInfo bi{u.buffer, 0, bytes};
+    const VkDescriptorImageInfo ii[4] = {
+        {s.point, s.ptcl_pre.view, VK_IMAGE_LAYOUT_GENERAL},
+        {VK_NULL_HANDLE, s.depth.view, VK_IMAGE_LAYOUT_GENERAL},
+        {VK_NULL_HANDLE, s.motion.view, VK_IMAGE_LAYOUT_GENERAL},
+        {s.point, in_view, VK_IMAGE_LAYOUT_GENERAL},
+    };
+    VkWriteDescriptorSet w[5]{};
+    w[0] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 0, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+            nullptr, &bi, nullptr};
+    for (uint32_t i = 0; i < 4; i++) {
+        w[i + 1] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+        w[i + 1].dstBinding = i + 1, w[i + 1].descriptorCount = 1, w[i + 1].pImageInfo = &ii[i];
+        w[i + 1].descriptorType = (i == 0 || i == 3) ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+    }
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s.ptcl_pipe);
+    vkCmdPushDescriptorSetKHR(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s.ptcl_layout, 0, 5, w);
+    vkCmdPushConstants(cmd, s.ptcl_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof ppc, &ppc);
+    vkCmdDispatch(cmd, (rw + 7) / 8, (rh + 7) / 8, 1);
+    if (!s.ptcl_told) {
+        s.ptcl_told = true;
+        logf("vk: ptcl motion: nn::vfx pixel-exact silhouette motion+depth active (%zu stamped, %zu paired of %zu active particles; G1/G11, RX_VK_DLSS_PARTICLES=1)",
+             items.size(), matched, cur.size());
+    }
+    return (int)items.size();
+}
+
 /// The bones a skinned draw's vertices use (the largest joint with a weight, plus one), read once a model; 0 when its
 /// buffers cannot be read. (2026-12-02, ACT4) Also detects 3-bone / 7-bone (and 2/6-bone) OoT meshes whose RGBA8 weight
 /// attribute pads unused trailing channel(s) with 0xFF (making raw weight sum = 2.00 and launching vertices +10 m off-screen),
@@ -1593,9 +1805,10 @@ uint32_t bones_used(const SkinnedDraw& k, uint32_t* extra_fmt = nullptr, const c
 void drop_all() {
     State& s = st();
     for (Image* im : {&s.color, &s.depth, &s.motion, &s.output, &s.lens_before, &s.lens_after, &s.blur, &s.fx_before,
-                      &s.fx_after, &s.fx_mask})
+                      &s.fx_after, &s.fx_mask, &s.ptcl_pre})
         drop_image(*im);
-    s.lens_before_frame = s.lens_after_frame = 0;
+    s.lens_before_frame = s.lens_after_frame = s.ptcl_pre_frame = 0;
+    s.ptcl_pre_tex = nullptr;
     for (auto& pb : s.pose_buffers)   // (the actor motion's poses and cameras)
         if (pb.buffer) {
             const State::PoseBuffer gone = pb;
@@ -2032,11 +2245,13 @@ void temporal_note_skinned_draw(const SkinnedDraw& k) {
             if (s.dedup_hash[slot] != dh) continue;
             const size_t idx = s.dedup_idx[slot];
             if (idx >= s.skins.size()) continue;
-            const auto& o = s.skins[idx];
+            auto& o = s.skins[idx];
             if (o.frame == now && o.k.depth == k.depth && o.k.vbuf == k.vbuf && o.k.ibuf == k.ibuf &&
                 o.k.count == k.count && o.k.base_vertex == k.base_vertex && o.k.object == k.object &&
-                o.k.bones == k.bones && o.k.program != k.program)
+                o.k.bones == k.bones && o.k.program != k.program) {
+                if (k.blended) o.k.blended = true;   // (G10: preserve alpha-blended flag across prepass+main dedup)
                 return true;
+            }
         }
         return false;
     };
@@ -2281,6 +2496,156 @@ void temporal_note_rigid_draw(const SkinnedDraw& k) {
     spent();
 }
 
+void temporal_ptcl_before(VkCommandBuffer cmd, Texture* color0, uint32_t level, uint32_t layer,
+                          void (*end_pass_fn)(VkCommandBuffer)) {
+    static const bool on = env_switch("RX_VK_DLSS_PARTICLES") > 0;
+    if (!on || !temporal_wanted() || !color0 || !color0->image || !(color0->usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) ||
+        color0->samples != VK_SAMPLE_COUNT_1_BIT || color0->type != VK_IMAGE_TYPE_2D)
+        return;
+    const uint64_t now = texture_frame_no();
+    State& s = st();
+    std::lock_guard lk(s.mu);
+    if (s.ptcl_pre_frame == now) return;
+    if (now < s.ptcl_retry_at) return;
+    const uint32_t w = std::max(1u, color0->width >> level), h = std::max(1u, color0->height >> level);
+    if (end_pass_fn) end_pass_fn(cmd);
+    if (!s.ptcl_pre.image || s.ptcl_pre.width != w || s.ptcl_pre.height != h || s.ptcl_pre.format != color0->format) {
+        if (!mblur_room()) {
+            s.ptcl_retry_at = now + 600;
+            return;
+        }
+        if (!make_lens_image(cmd, s.ptcl_pre, color0->format, w, h)) {
+            s.ptcl_retry_at = now + 600;
+            return;
+        }
+    }
+    full_barrier(cmd);
+    const VkImageCopy c{{VK_IMAGE_ASPECT_COLOR_BIT, level, layer, 1}, {0, 0, 0},
+                        {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0}, {w, h, 1}};
+    vkCmdCopyImage(cmd, color0->image, VK_IMAGE_LAYOUT_GENERAL, s.ptcl_pre.image, VK_IMAGE_LAYOUT_GENERAL, 1, &c);
+    full_barrier(cmd);
+    s.ptcl_pre_frame = now;
+    s.ptcl_pre_tex = color0;
+}
+
+void temporal_note_ptcl_draw(const PtclDraw& pd) {
+    static const bool on = env_switch("RX_VK_DLSS_PARTICLES") > 0;
+    static const bool fx_log = env_switch("RX_VK_FG_FX_LOG") > 0;
+    static std::atomic<int> diag_fail{0}, diag_ok_c14{0}, diag_ok_ssbo{0};
+    auto note_fail = [&](const char* why, uint64_t a = 0, uint64_t b = 0) {
+        if (fx_log && diag_fail.fetch_add(1, std::memory_order_relaxed) < 8)
+            logf("vk: ptcl-diag skip (%s) prog=%016llx inst=%d s1=%llu s2=%llu a=%llu b=%llu", why,
+                 (unsigned long long)pd.program, pd.instances, (unsigned long long)pd.ssbo1_size,
+                 (unsigned long long)pd.ssbo2_size, (unsigned long long)a, (unsigned long long)b);
+    };
+    if (!on || !temporal_wanted() || !pd.depth || !pd.c14 || pd.c14_size < 0x170 || !pd.ssbo1 || pd.ssbo1_size < 256 ||
+        !pd.ssbo2 || pd.ssbo2_size < 16 || pd.instances <= 0)
+        return;
+    float c14[92]{};   // (0x170 bytes: 0..15 col-major emitter mat4, 80..81 base scale, 88..89 emitter scale)
+    if (!ub_read(pd.c14, c14, sizeof c14)) {
+        note_fail("c14_read");
+        return;
+    }
+    bool c14_ok = true;
+    for (int i = 0; i < 15; i++)
+        if ((i & 3) != 3 && !std::isfinite(c14[i])) c14_ok = false;
+    const float c14_basis = c14[0] * c14[0] + c14[1] * c14[1] + c14[2] * c14[2] +
+                            c14[4] * c14[4] + c14[5] * c14[5] + c14[6] * c14[6] +
+                            c14[8] * c14[8] + c14[9] * c14[9] + c14[10] * c14[10];
+    if (!(c14_basis > 1e-6f)) c14_ok = false;
+    const float sx_mul = c14[80] * c14[88], sy_mul = c14[81] * c14[89];
+    if (!std::isfinite(sx_mul) || !std::isfinite(sy_mul)) {
+        note_fail("c14_scale");
+        return;
+    }
+    // (Divided-instance shaders like poe_21ad3cb6c847cbb5 divide InstanceIndex by 8 so ssbo2 holds inst/8 entries;
+    // clamp to ssbo2_size / 16 and cap to 32 per draw / 128 per frame to keep replay-thread CPU cost negligible.)
+    const int n = std::min<int>(pd.instances, std::min<int>(32, (int)(pd.ssbo2_size / 16)));
+    if (n <= 0) {
+        note_fail("ssbo2_small", pd.instances, pd.ssbo2_size);
+        return;
+    }
+    uint32_t idx_buf[32 * 4];
+    if (!memory_read_as_submitted(pd.ssbo2, idx_buf, (uint64_t)n * 16)) {
+        note_fail("ssbo2_read", (uint64_t)n * 16, pd.ssbo2);
+        return;
+    }
+    const uint64_t now = texture_frame_no();
+    State& s = st();
+    std::lock_guard lk(s.mu);
+    if (s.ptcls_frame != now) {
+        s.ptcls.clear();
+        s.ptcls_frame = now;
+    }
+    if (s.ptcls.size() >= 128) return;
+    float pblk[64]{};   // (256-byte nn::vfx particle record: 4..15 row-major 3x4 spawn mat, 32..34 pos, 48..49 scale, 59 spawn_time)
+    int added = 0;
+    for (int i = 0; i < n && s.ptcls.size() < 128; i++) {
+        const uint32_t pidx = idx_buf[i * 4];
+        if ((uint64_t)(pidx + 1) * 256 > pd.ssbo1_size) {
+            if (i == 0) note_fail("pidx_oob", pidx, pd.ssbo1_size);
+            continue;
+        }
+        if (!memory_read_as_submitted(pd.ssbo1 + ((uint64_t)pidx << 8), pblk, sizeof pblk)) {
+            if (i == 0) note_fail("ssbo1_read", pidx);
+            continue;
+        }
+        const float px = pblk[32], py = pblk[33], pz = pblk[34];
+        const float psx = pblk[48], psy = pblk[49];
+        if (!std::isfinite(px) || !std::isfinite(py) || !std::isfinite(pz) || !std::isfinite(psx) || !std::isfinite(psy))
+            continue;
+        const float rx = 0.5f * std::fabs(psx * sx_mul);
+        const float ry = 0.5f * std::fabs(psy * sy_mul);
+        // Pixel-exact delta = |post - pre| already eliminates background smear; reject only giant > 1.5 m sky/fog quads.
+        if (!(rx > 1e-4f && ry > 1e-4f) || rx > 1.50f || ry > 1.50f) continue;
+        bool ssbo_mat_ok = true;
+        for (int m = 4; m < 16; m++)
+            if (!std::isfinite(pblk[m])) ssbo_mat_ok = false;
+        const float sm_basis = pblk[4] * pblk[4] + pblk[5] * pblk[5] + pblk[6] * pblk[6] +
+                               pblk[8] * pblk[8] + pblk[9] * pblk[9] + pblk[10] * pblk[10] +
+                               pblk[12] * pblk[12] + pblk[13] * pblk[13] + pblk[14] * pblk[14];
+        if (!(sm_basis > 1e-6f)) ssbo_mat_ok = false;
+        const bool used_ssbo = (pd.use_ssbo_mat && ssbo_mat_ok) || (!c14_ok && ssbo_mat_ok);
+        if (!used_ssbo && !c14_ok) continue;
+        float wx = 0.0f, wy = 0.0f, wz = 0.0f;
+        if (used_ssbo) {
+            // FOLLOW_TYPE_NONE (cb=0xe001, 7/7 Poe shaders): per-particle 3x4 row-major spawn matrix at ssbo1+0x10..0x3F.
+            wx = px * pblk[4] + py * pblk[5] + pz * pblk[6] + pblk[7];
+            wy = px * pblk[8] + py * pblk[9] + pz * pblk[10] + pblk[11];
+            wz = px * pblk[12] + py * pblk[13] + pz * pblk[14] + pblk[15];
+        } else {
+            // FOLLOW_TYPE_ALL (cb=0x6001, Navi etc.): column-major emitter mat4 in c14[0..15].
+            wx = px * c14[0] + py * c14[4] + pz * c14[8] + c14[12];
+            wy = px * c14[1] + py * c14[5] + pz * c14[9] + c14[13];
+            wz = px * c14[2] + py * c14[6] + pz * c14[10] + c14[14];
+        }
+        if (!std::isfinite(wx) || !std::isfinite(wy) || !std::isfinite(wz) || std::fabs(wx) > 1e5f || std::fabs(wy) > 1e5f ||
+            std::fabs(wz) > 1e5f)
+            continue;
+        uint32_t spawn_bits = 0;
+        std::memcpy(&spawn_bits, &pblk[59], 4);
+        uint64_t uid = pd.program ^ ((uint64_t)pidx * 0x9e3779b97f4a7c15ull) ^ ((uint64_t)spawn_bits * 0xbf58476d1ce4e5b9ull);
+        uid ^= uid >> 30;
+        uid *= 0xbf58476d1ce4e5b9ull;
+        uid ^= uid >> 27;
+        State::Ptcl item{};
+        item.depth = pd.depth;
+        item.uid = uid;
+        item.pos[0] = wx, item.pos[1] = wy, item.pos[2] = wz;
+        item.rx = std::clamp(rx, 0.03f, 1.50f);
+        item.ry = std::clamp(ry, 0.03f, 1.50f);
+        item.additive = pd.additive;
+        s.ptcls.push_back(item);
+        added++;
+        if (fx_log && (used_ssbo ? (diag_ok_ssbo.fetch_add(1, std::memory_order_relaxed) < 5)
+                                 : (diag_ok_c14.fetch_add(1, std::memory_order_relaxed) < 3))) {
+            logf("vk: ptcl-diag ok prog=%016llx pidx=%u wpos=(%.2f,%.2f,%.2f) r=(%.2f,%.2f) ssbo_mat=%d add=%d n=%d",
+                 (unsigned long long)pd.program, pidx, wx, wy, wz, item.rx, item.ry, used_ssbo ? 1 : 0, pd.additive ? 1 : 0, n);
+        }
+    }
+    if (!added) note_fail("zero_valid", n, idx_buf[0]);
+}
+
 namespace {
 /// The Upscaler's Off: the gameplay upscale's input stretched into its output, in place of the network (temporal_upscale's
 /// dispatches, found the same way). known: one of the gameplay networks by its key; else a network of that shape, taken only
@@ -2480,6 +2845,8 @@ bool temporal_upscale(VkCommandBuffer cmd, uint64_t key, bool known, Texture* in
     const uint64_t now = texture_frame_no();
     const uint64_t last = s.last_frame;
     bool reset = !last || now - last > 2;
+    uint8_t reset_reason = reset ? 1 : 0;
+    float cut_val = 0.0f;
     struct {
         float reproject[16];
         float jitter[2];
@@ -2494,12 +2861,30 @@ bool temporal_upscale(VkCommandBuffer cmd, uint64_t key, bool known, Texture* in
     std::memcpy(previous, s.last_vp, sizeof previous);
     dlss_math::unjitter(previous, s.last_jitter);
     bool motion = !reset && dlss_math::reprojection(cam.current, previous, pc.reproject);
-    // (2026-12-03, CAM_CUT1) Catch camera cuts, room/position teleports, and sudden FOV snaps directly from camera
-    // matrices so both the temporal upscaler and FSR 3.1 FI reset cleanly instead of smearing two scenes together.
+    if (!reset && !motion) reset_reason = 3;
+    // (2026-12-03, CAM_CUT1 / 2026-12-07, CAM_CUT2) Catch camera cuts, room/position teleports, and sudden FOV snaps directly
+    // from camera matrices so both the temporal upscaler and FSR 3.1 FI reset cleanly instead of smearing two scenes together.
     static const bool cam_cut_on = env_switch("RX_VK_CAM_CUT_RESET") != 0;
-    if (motion && cam_cut_on && dlss_math::is_camera_cut(pc.reproject, projection, s.last_proj)) {
-        motion = false;
-        reset = true;
+    static const bool cam_cut_smart = env_switch("RX_VK_CAM_CUT_SMART") != 0;
+    if (motion && cam_cut_on) {
+        dlss_math::CutDetail cd{};
+        bool is_cut = false;
+        if (cam_cut_smart) {
+            float cur_unjit[16];
+            std::memcpy(cur_unjit, cam.current, sizeof cur_unjit);
+            dlss_math::unjitter(cur_unjit, cam.jitter);
+            is_cut = dlss_math::is_camera_cut_smart(cur_unjit, projection, previous, s.last_proj, pc.reproject, s.smart_cam, &cd);
+        } else {
+            is_cut = dlss_math::is_camera_cut_detail(pc.reproject, projection, s.last_proj, &cd);
+        }
+        if (is_cut) {
+            motion = false;
+            reset = true;
+            reset_reason = (uint8_t)(3 + cd.kind);   // 4=fov, 5=rot, 6=pos, 7=singular
+            cut_val = cd.kind == 1 ? cd.fov_ratio : cd.kind == 2 ? cd.rot_val : cd.pos_val;
+        }
+    } else if (reset) {
+        s.smart_cam.reset();
     }
     if (!motion) reset = true;   // (without a valid reprojection, prior history has no mapping to this camera)
     pc.jitter[0] = cam.jitter[0], pc.jitter[1] = cam.jitter[1];
@@ -2537,8 +2922,11 @@ bool temporal_upscale(VkCommandBuffer cmd, uint64_t key, bool known, Texture* in
     prep();
     full_barrier(cmd);
     // (what moves by itself: the skinned draws drawn again over the camera's motion, with their own)
-    const int actors = actor_motion(cmd, cam, previous, rw, rh, dview, motion);
+    const int actors = actor_motion(cmd, cam, projection, previous, rw, rh, dview, motion);
     if (actors) full_barrier(cmd);
+    // (2026-12-07, G1/G11, RX_VK_DLSS_PARTICLES=1) nn::vfx particle motion + depth over the scene's motion & depth.
+    const int ptcls = ptcl_motion(cmd, cam, projection, previous, rw, rh, in, in_view, motion, fsr_flip);
+    if (ptcls) full_barrier(cmd);
     // (2026-12-03, LENS_FG1) If OoT's Lens of Truth eye pass drew this frame, stamp zero motion and near-plane depth
     // onto the modified ring/sparkle pixels so the upscaler & FSR 3.1 FI lock the eye cleanly without ghost rings.
     if (s.lens_before_frame == now && s.lens_after_frame == now && s.lens_before.view && s.lens_after.view &&
@@ -2636,7 +3024,7 @@ bool temporal_upscale(VkCommandBuffer cmd, uint64_t key, bool known, Texture* in
     if (fsr3_inputs::share_with_temporal() && (fsr3fi::frames_wanted() || fsr3_inputs::fg_wanted()) && has_fsr_cam &&
         iw == rw && ih == rh && s.depth.view && s.motion.view) {
         fsr3_inputs::publish_temporal(s.color.view, s.depth.view, s.depth.image, s.motion.view, s.motion.image, rw, rh,
-                                      f.jitter, fsr_cam, reset, now);
+                                      f.jitter, fsr_cam, reset, now, cmd, reset_reason, cut_val, s.faded_near_actor);
     } else if (motion && (fsr3fi::frames_wanted() || fsr3_inputs::fg_chain_wanted()) && f.motion.image) {
         const bool took = fsr3_inputs::take_motion(cmd, f.motion.image, rw, rh);
         static bool told = false;

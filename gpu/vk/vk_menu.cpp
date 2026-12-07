@@ -157,8 +157,12 @@ const char* tx_nits(int v) {
     return b;
 }
 const char* tx_fps_cap(int v) {
+#ifdef __PROSPERO__
+    return v < 0 ? "30 fps (locked)" : "Unlocked (60 Hz)";
+#else
     static const char* const t[] = {"60 (the console's)", "90", "120", "144", "165", "240", "Uncapped"};
     return t[v < 0 ? 0 : v > 6 ? 6 : v];
+#endif
 }
 // (longshot) Motion controls: the choice, and whether a connected controller has a gyroscope (host/pad_sdl.c). Either can be
 // chosen whatever is connected: a pad plugged in later is read when it comes
@@ -424,6 +428,10 @@ void add_screen_size(std::vector<dm::Size>& modes, uint32_t sw, uint32_t sh) {
 }
 const std::vector<Out>& outputs() {
     static const std::vector<Out> v = [] {
+#ifdef __PROSPERO__
+        // (2026-12-07, PS5_MENU_SAFE) Safe 16:9 PS5 output resolutions (omits 4K/5K/ultrawide sizes that OOM PS5).
+        return std::vector<Out>{kGameOutput, {1280, 720}, {1600, 900}, {1920, 1080}, {2560, 1440}};
+#else
         const char* e = getenv("HOS_DISPLAY_MODES");
         std::vector<Out> o{kGameOutput};
         std::vector<dm::Size> modes = e ? dm::parse_list(e) : screen_modes();
@@ -443,6 +451,7 @@ const std::vector<Out>& outputs() {
             std::sort(o.begin() + 1, o.end(), [](Out a, Out b) { return a.w != b.w ? a.w < b.w : a.h < b.h; });
         }
         return o;
+#endif
     }();
     return v;
 }
@@ -674,6 +683,15 @@ const char* tx_resolution(int v) {
         return b;
     }
     snprintf(b, sizeof b, "%d%% (%ux%u)", ur::percent(v), w, h);
+    return b;
+}
+const char* tx_res_scale(int v) {
+    static char b[48];
+    const int pct = std::clamp(v, 35, 100);
+    const Out o = shown_output();
+    const uint32_t w = (uint32_t)(o.w * pct / 100.0f + 0.5f) & ~1u;
+    const uint32_t h = (uint32_t)(o.h * pct / 100.0f + 0.5f) & ~1u;
+    snprintf(b, sizeof b, "%.2f (%ux%u)", pct / 100.0f, w, h);
     return b;
 }
 /// The Render resolution: the value chosen, for the Upscaler shown (every one: each value with each Upscaler)
@@ -1396,8 +1414,15 @@ Row rows[] = {
      "Which of NVIDIA's DLSS networks draws the picture.", hn_dlss_model, false, true},
     {TAB_GRAPHICS, "Render resolution", &opts.resolution, 0, ur::kValues - 1, 1, tx_resolution,
      "The share of the output the 3D is drawn at; the Upscaler fills in the rest.", hn_resolution},
+    {TAB_GRAPHICS, "Render scale", &opts.res_scale, 35, 100, 5, tx_res_scale,
+     "3D render scale before FSR 3.1 upscaling (1.00 = native, 0.95, 0.90, 0.85...). Changes live in real time.",
+     nullptr, false, true},
     {TAB_GRAPHICS, "Sharpness", &opts.sharpness, 0, 100, 10, tx_percent,
      "Sharpens the picture as it goes to the window, with any filter. Too much shows halos around edges.", hn_sharpness},
+    {TAB_GRAPHICS, "Reactive mask", &opts.reactive, 0, 1, 1, tx_onoff,
+     "Keeps thin effects such as rain, smoke and sparks sharp under FSR 3.1, at the cost of slight shimmer on distant fog "
+     "and terrain. Changes at once.",
+     nullptr, false, true},
     {TAB_GRAPHICS, "Frame generation and latency", nullptr, 0, 0, 0, nullptr, nullptr, nullptr, false, true, -1, true},
     {TAB_GRAPHICS, "Frame generation", &opts.framegen, 0, 8, 1, tx_framegen,
      "Makes frames between the game's own, for smoother motion, at a little input delay. Fast motion or camera cuts can "
@@ -1963,7 +1988,47 @@ bool intel_compiler_row() {
 }
 bool laptop_row() { return dev.props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU; }   // (Set up for a weak laptop)
 bool is_laptop_row(const Row& r) { return !r.value && r.tab == TAB_DEBUG && !strcmp(r.name, "Set up for a weak laptop"); }
+#ifdef __PROSPERO__
+// (2026-12-07, PS5_MENU_SAFE) Hide PC-only and profile/boot-breaking rows on PS5 so the in-game menu can never
+// softlock startup (vsync=1), wipe dlss=3 / FSR3+FG pairing, trigger OOM (astc_as_rgba8, 4K output), or break
+// env-managed scaling/pacing/threading. Safe live options (Sharpness, FrameGen Off/2x, CRT, HDR, Aniso, Shadow res,
+// Audio, Gameplay QoL, DualSense Controls/Motion, Debug tools) remain accessible.
+bool ps5_row_allowed(int i) {
+    const Row& r = rows[i];
+    const int* v = r.value;
+    if (r.heading) {
+        if (r.tab == TAB_GRAPHICS && !strcmp(r.name, "GPU and memory")) return false;
+        if (r.tab == TAB_DEBUG && !strcmp(r.name, "Developer")) return false;
+        return true;
+    }
+    if (v == &opts.preset || v == &opts.ultrawide || v == &opts.handheld ||
+        v == &opts.dlss || v == &opts.dlss_model || v == &opts.resolution ||
+        v == &opts.framegen_by || v == &opts.pace ||
+        v == &opts.fullscreen || v == &opts.vsync || v == &opts.upscale || v == &opts.wide_menus ||
+        v == &opts.gpu_device || v == &opts.threaded_rendering)
+        return false;
+    if (v == &opts.crt_lines && opts.crt_filter == 0) return false;
+    if (v == &opts.mute_background || v == &output_pick) return false;
+    if (v == &opts.realtime || v == &opts.discord) return false;
+    if (v == &opts.pad_background || v == &opts.mouse_native || v == &opts.mouse_sens ||
+        v == &opts.mouse_invert || v == &opts.mouse_invert_x || v == &opts.walk_mode ||
+        v == &opts.walk_speed || v == &opts.menu_shortcut || v == &opts.compact_menu_key)
+        return false;
+    if (v == &opts.descriptor_reuse || v == &opts.sampler_cache || v == &opts.robust || v == &opts.astc_rgba8)
+        return false;
+    if (i == kBugReportRow || i == kRestartRow) return false;
+    if (!v && r.tab == TAB_GRAPHICS && !strcmp(r.name, "Custom output size")) return false;
+    if (!v && r.tab == TAB_DEBUG && (!strcmp(r.name, "Save my pipeline list") || !strcmp(r.name, "Set up for a weak laptop")))
+        return false;
+    return true;
+}
+#endif
 bool row_shown(int i) {
+#ifdef __PROSPERO__
+    if (!ps5_row_allowed(i)) return false;
+#else
+    if (rows[i].value == &opts.res_scale) return false;
+#endif
     const int* v = rows[i].value;
     return ((rows[i].cheat < 0 && v != &opts.damage_taken) || cheats_on()) && (v != &opts.reflex || reflex_available()) &&
            (v != &opts.antilag || antilag_available()) && (v != &opts.intel_compiles || intel_compiler_row()) &&
@@ -2005,9 +2070,9 @@ constexpr int64_t kMarqueeStep = 150000000LL, kMarqueeRest = 1200000000LL;   // 
 int hover_tab = -1;
 int drag_row = -1;
 bool mouse_read = false;   // (the menu has read the mouse since it opened)
-bool is_slider(const Row& r) { return r.value == &opts.sharpness || r.value == &opts.mouse_sens || r.value == &opts.gyro_sens_x || r.value == &opts.gyro_sens_y || r.value == &opts.volume || r.value == &opts.camera_speed || r.value == &opts.fov; }
+bool is_slider(const Row& r) { return r.value == &opts.res_scale || r.value == &opts.sharpness || r.value == &opts.mouse_sens || r.value == &opts.gyro_sens_x || r.value == &opts.gyro_sens_y || r.value == &opts.volume || r.value == &opts.camera_speed || r.value == &opts.fov; }
 /// (a scale: the arrows and a click stop at its ends; Rumble strength would go from Off to its strongest)
-bool stops_at_ends(const Row& r) { return r.value == &opts.ultrawide || r.value == &opts.mouse_sens || r.value == &opts.rumble || r.value == &opts.gyro_sens_x || r.value == &opts.gyro_sens_y || r.value == &opts.volume || r.value == &opts.camera_speed || r.value == &opts.fov; }
+bool stops_at_ends(const Row& r) { return r.value == &opts.res_scale || r.value == &opts.ultrawide || r.value == &opts.mouse_sens || r.value == &opts.rumble || r.value == &opts.gyro_sens_x || r.value == &opts.gyro_sens_y || r.value == &opts.volume || r.value == &opts.camera_speed || r.value == &opts.fov; }
 /// (the ini's Rumble strength on the menu's steps: 0 to 150, the nearest 25)
 int rumble_step(int v) { return (std::min(std::max(v, 0), 150) + 12) / 25 * 25; }
 // (longshot) A run's environment over a saved row (RX_VK_PACE=1, HOS_OUTPUT_RES=...): for that run only. save() writes the
@@ -2790,6 +2855,21 @@ void set_row(Row& r, int v, int dir, bool keep = true) {
     // (the scaling rows: only what can run here; the Render resolution row through the Upscaler's own steps)
     // (the Upscaler by engine; the Render resolution's Native is the engine's full-size form: upscaler_rows.h)
     if (r.value == &opts.dlss) v = ur::step_engine(upscaler(), dir, upscalers_available());
+    if (r.value == &opts.reactive) env_release(&opts.reactive);
+    if (r.value == &opts.res_scale) env_release(&opts.res_scale);
+#ifdef __PROSPERO__
+    // (2026-12-07, PS5_MENU_SAFE) Frame generation on 60 Hz PS5 only toggles Off (0) <-> 2x (2), never >2x or Auto.
+    if (r.value == &opts.framegen) {
+        env_release(&opts.framegen);
+        v = *r.value >= 2 ? 0 : 2;
+        if (v == 2 && env_on("RX_VK_FSR_FG") && !getenv("RX_VK_DLSS") && opts.dlss != ur::FSR3)
+            opts.dlss = ur::FSR3, samplers_changed(), temporal_reset_failure();
+    }
+    if (r.value == &opts.fps_cap) {
+        env_release(&opts.fps_cap);
+        v = *r.value < 0 ? 0 : -1;
+    }
+#endif
     if (r.value == &opts.resolution) {
         int up = upscaler(), res = *r.value;
         ur::step_render(upscaler(), ur::snap_render(upscaler(), *r.value), dir, &up, &res);
@@ -2826,9 +2906,9 @@ void set_row(Row& r, int v, int dir, bool keep = true) {
     if (r.value == &opts.mic && can_mic()) mic_chosen();   // (longshot)
     if (r.value == &output_pick) output_chosen();
     // (longshot: the samplers made again, at once: their anisotropy, and the upscalers' LOD bias, vk_draw.cpp upscale_lod_bias)
-    if (r.value == &opts.anisotropy || r.value == &opts.dlss || r.value == &opts.resolution || r.value == &opts.preset)
+    if (r.value == &opts.anisotropy || r.value == &opts.dlss || r.value == &opts.resolution || r.value == &opts.res_scale || r.value == &opts.preset)
         samplers_changed();
-    if (r.value == &opts.dlss || r.value == &opts.resolution || r.value == &opts.dlss_model)
+    if (r.value == &opts.dlss || r.value == &opts.resolution || r.value == &opts.res_scale || r.value == &opts.dlss_model)
         temporal_reset_failure();
     if (r.value == &opts.descriptor_reuse || r.value == &opts.sampler_cache)   // (longshot: in play, vk_draw.cpp)
         menu_debug_rows(opts.descriptor_reuse, opts.sampler_cache);
@@ -4972,6 +5052,13 @@ void menu_init() {
     bool has_options = false;
     bool has_output = false;   // (an output_res= line: the Output resolution chosen; none: hos_output_default, as the host)
     bool has_memory_budget = false;   // (a file from before memory_budget: its preset's)
+#ifdef __PROSPERO__
+    // (2026-12-07) Set PS5 row bounds BEFORE reading longshot_options.ini so frame_rate_cap=-1 (30 fps locked) isn't clamped to 0.
+    for (Row& r : rows) {
+        if (r.value == &opts.framegen) r.lo = 0, r.hi = 2, r.step = 2;
+        if (r.value == &opts.fps_cap) r.lo = -1, r.hi = 0, r.step = 1;
+    }
+#endif
     const char* cheats = getenv("HOS_OOT_CHEATS");
     cheats_env = cheats && !strcmp(cheats, "1");
     if (cheats_env) {
@@ -5092,7 +5179,31 @@ void menu_init() {
     // (2026-11-30, AU1: 1 = Auto, a frame at each of the display's refreshes at its own time, so a game that dips under 30 (the
     // walk-in after a load, a song's close-up: 22-29 fps in declogs/4.log) is still shown at an even 60 instead of 2x its rate,
     // which lands unevenly on a 60 Hz screen. It was 2 at least: Auto could only be had from the menu)
+#ifdef __PROSPERO__
+    // (2026-12-07, PS5_MENU_SAFE) Self-heal unsafe ini values on PS5 so stale/broken longshot_options.ini never softlocks
+    // boot (vsync=1), OOMs (astc_rgba8=1), runs in slow motion (realtime=0), goes past 2x FG, or loses dlss=3 under FSR3 FG.
+    opts.vsync = 0;
+    opts.pace = 1;   // (frame pacing always ON on PS5)
+    if (opts.framegen > 2) opts.framegen = 2;
+    if (opts.framegen == 1) opts.framegen = 2;
+    opts.realtime = 1;
+    opts.astc_rgba8 = 0;
+    opts.descriptor_reuse = 1;
+    opts.sampler_cache = 1;
+    if (opts.preset == kAutoPreset) opts.preset = 0;
+    if (env_on("RX_VK_FSR_FG") && opts.framegen > 0 && !getenv("RX_VK_DLSS")) opts.dlss = ur::FSR3;
+    opts.res_scale = ((std::clamp(opts.res_scale, 35, 100) + 2) / 5) * 5;
+    if (const char* e = getenv("HOS_RES_SCALE"); e && *e) {
+        const int pct = ((std::clamp((int)(atof(e) * 100.0 + 0.5), 35, 100) + 2) / 5) * 5;
+        env_override(&opts.res_scale, pct);
+    }
+    if (const char* e = getenv("RX_VK_FRAMEGEN"); e && *e && atoi(e) == 0) env_override(&opts.framegen, 0);
+    if (const char* e = getenv("RX_VK_FRAMEGEN_MULT")) env_override(&opts.framegen, std::min(std::max(atoi(e), 1), 2));
+    if (const char* e = getenv("HOS_FPS_MAX"); e && *e) env_override(&opts.fps_cap, atoi(e) == 30 ? -1 : 0);
+    else if (const char* e = getenv("HOS_PERF_30"); e && *e) env_override(&opts.fps_cap, atoi(e) != 0 ? -1 : 0);
+#else
     if (const char* e = getenv("RX_VK_FRAMEGEN_MULT")) env_override(&opts.framegen, std::min(std::max(atoi(e), 1), 8));
+#endif
     if (const char* e = getenv("RX_VK_PACE")) env_override(&opts.pace, !env_value_off(e));
     if (const char* e = getenv("RX_VK_UPSCALE"))
         for (Row& r : rows)
@@ -5102,6 +5213,9 @@ void menu_init() {
     if (const char* e = getenv("HOS_SKIP_OPENING")) env_override(&opts.skip_opening, !env_value_off(e));
     // (vk_texture.cpp reads RX_VK_ASTC_RGBA8 over the row: the row shows it, fixed (row_fixed), and the ini keeps the player's)
     if (const char* e = getenv("RX_VK_ASTC_RGBA8")) env_override(&opts.astc_rgba8, !env_value_off(e));
+    // (2026-12-07) RX_VK_REACTIVE=0/1 overrides for this run; unset lets longshot_options.ini (reactive_mask=, default 1)
+    // and the live in-game Reactive mask toggle control it.
+    if (const char* e = getenv("RX_VK_REACTIVE"); e && *e) env_override(&opts.reactive, atoi(e) != 0 ? 1 : 0);
     if (const char* e = getenv("RX_VK_NO_INTEL_SERIAL")) env_override(&opts.intel_compiles, env_value_off(e) ? 2 : 1);
     if (const char* e = getenv("RX_VK_COMPUTE_QUICK_FIRST")) env_override(&opts.intel_quick, !env_value_off(e));
     if (const char* e = getenv("HOS_OUTPUT_RES")) {
@@ -5123,6 +5237,13 @@ void menu_init() {
 /// Discord 2026-11-10). RX_VK_AUTO_PRESET=0: a first start keeps the defaults, as before Auto.
 /// RX_VK_AUTO_PRESET_VRAM_MB=<n>: the card's memory taken as n MB, to try the choice for a smaller or larger card
 void menu_auto_for_gpu(const VkPhysicalDeviceProperties& props, ::auto_settings::Hardware hw) {
+#ifdef __PROSPERO__
+    // (2026-12-07, PS5_MENU_SAFE) Never let PC's Auto preset ("integrated GPU: Minimum; game's own upscaler") overwrite
+    // PS5 profiles (which would wipe dlss=3 and drop resolution to 50%).
+    (void)props, (void)hw;
+    first_start = false;
+    return;
+#endif
     const bool first = first_start;
     first_start = false;
     if (const char* e = getenv("RX_VK_AUTO_PRESET_VRAM_MB")) hw.vram_mb = (uint32_t)atoll(e);
@@ -5160,7 +5281,14 @@ void menu_auto_for_gpu(const VkPhysicalDeviceProperties& props, ::auto_settings:
 }
 
 // (the switches read once, at the first present: they are for the whole run, and each present asked twice)
-int menu_vsync() { static const int run = env_on("RX_VK_FIFO") ? 1 : env_on("RX_VK_IMMEDIATE") ? 2 : 0; return run ? run : opts.vsync; }
+int menu_vsync() {
+    static const int run = env_on("RX_VK_FIFO") ? 1 : env_on("RX_VK_IMMEDIATE") ? 2 : 0;
+#ifdef __PROSPERO__
+    return run;   // (2026-12-07, PS5_MENU_SAFE: always Auto (0) unless explicitly overridden via env; avoids FIFO boot softlock)
+#else
+    return run ? run : opts.vsync;
+#endif
+}
 /// (longshot) The Threaded rendering row, resolved once for the run (threaded_rendering.h): the row as the options file had it
 /// at the start (menu_init, asked here too: a reader can come before the device is picked), the logical processors the process
 /// may run on (usable_cpus: its affinity mask) and, for Auto, whether the mode is safe on this run. Known at the start and
@@ -5208,10 +5336,20 @@ bool intel_compiles_side_by_side() {   // (RX_VK_NO_INTEL_SERIAL in the row: men
 // (Intel's Windows driver only, where the row shows: Mesa's ANV ignores DISABLE_OPTIMIZATION, same instructions, spills and
 // compile time on an Iris Xe, its slow part register allocation at SIMD32)
 bool intel_quick_compute() { return opts.intel_quick != 0 && intel_compiler_row(); }   // (RX_VK_COMPUTE_QUICK_FIRST in it: menu_init)
-bool resolution_auto() { return opts.resolution == 0; }
+bool resolution_auto() {
+#ifdef __PROSPERO__
+    return false;
+#else
+    return opts.resolution == 0;
+#endif
+}
 int resolution_scale() {
+#ifdef __PROSPERO__
+    return std::clamp(opts.res_scale, 35, 100) * 100;
+#else
     const float s = upscaler_rows::percent(ur::snap_render(upscaler(), opts.resolution)) / 100.0f;
     return s > 0 ? (int)(twelfths(s) * 10000.0f / 12.0f + 0.5f) : 0;   // (the twelfth game_size labels)
+#endif
 }
 
 /// The usable GPUs counted (vk_main.cpp pick_device, gpu_device_cards filled): the row offers them, and a card the options file

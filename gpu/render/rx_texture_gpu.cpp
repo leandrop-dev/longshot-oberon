@@ -1121,7 +1121,7 @@ fn DecompressBlock(coord: vec2<u32>, layer: u32) {
 }
 
 fn SwizzleOffset(pos: vec2<u32>) -> u32 {
-    // (the Switch 2's GOB swizzle: the Tegra X1's with offset bits 5 and 6 swapped)
+    // (the NS2's GOB swizzle: the Tegra X1's with offset bits 5 and 6 swapped)
     return ((pos.x & 32u) << 3u) | ((pos.y & 4u) << 5u) | ((pos.x & 16u) << 2u) | ((pos.y & 2u) << 4u) |
            ((pos.y & 1u) << 4u) | (pos.x & 15u);
 }
@@ -1173,7 +1173,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     let px = gid.x << params.bpp_log2;   // (bytes into the row)
     let swizzle = ((px & 32u) << 3u) | ((gid.y & 4u) << 5u) | ((px & 16u) << 2u) | ((gid.y & 2u) << 4u) |
-                  ((gid.y & 1u) << 4u) | (px & 15u);   // (the Switch 2's GOB swizzle)
+                  ((gid.y & 1u) << 4u) | (px & 15u);   // (the NS2's GOB swizzle)
     let block_y = gid.y >> 3u;
     var offset = params.base_offset;
     offset = offset + gid.z * params.layer_stride;

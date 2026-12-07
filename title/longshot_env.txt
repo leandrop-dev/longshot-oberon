@@ -1,36 +1,32 @@
-# Longshot Oberon 3.0.0: longshot_env.txt. One NAME=value per line, # for comments. Copy this file into the title folder on
-# the console as longshot_env.txt (replace the old one). Every line here is set the way it was tested for 3.0.0: the ones
+# Longshot Oberon 3.1.0: longshot_env.txt. One NAME=value per line, # for comments. Copy this file into the title folder on
+# the console as longshot_env.txt (replace the old one). Every line here is set the way it was tested for 3.1.0: the ones
 # you can change to taste are marked "yours", the rest are tested values (some of them differ from the code's own default,
 # so keep them in the file even if they look like defaults).
 
-# ==== PROFILE: docked 1080p, FSR-upscaled (3D at 0.9, 1746x982), 30 fps, frame generation to 60 (the tested one) ====
-# the docked profile at 1920x1080 with the 3D drawn at 0.9 of it and FSR 3.1 upscaling it to a real 1920x1080, and frame
-# generation taking it to 60. This is the profile 3.0.0 was tested with the most. yours: HOS_RES_SCALE=0.8 (1536x864) for
-# more room
+# ==== PROFILE: docked 1080p, 30 fps, async FSR 3.1 frame generation to 60 (default shipped profile) ====
+# Output resolution (1920x1080 default, HDMI mode follows on restart) and Render scale (0.90 default, 1.00..0.35 in
+# 0.05 steps, live in real time) are controlled from the in-game menu and saved in longshot_options.ini.
 HOS_HANDHELD=0
-HOS_OUTPUT_RES=1920x1080
-HOS_PS5_DISPLAY=1920x1080
-HOS_RES_SCALE=0.90
 
 # ---- frame rate ----
-# locked, evenly paced 30 (each frame shown for two refreshes). 0: unlocked
-HOS_PERF_30=1
+# Game frame rate cap (30 fps locked / Unlocked 60 Hz) is controlled live from the in-game menu (longshot_options.ini,
+# default frame_rate_cap=-1 = 30 fps locked with even 2-vblank pacing when FG is off).
 # yours: the pause menu, the map and the L1/R1 quick menus at the game's own 60 (no world behind them, so they are cheap).
 # With frame generation this keeps the menus native 60. 0: the menus at 30 like the rest
 HOS_MENU_60=1
 # how long a closed L1/R1 quick menu still counts as open, in ms (30: back to the game's 30 + frame generation at once)
 HOS_MENU_QUICK_MS=30
 
-# ---- frame generation (yours: RX_VK_FRAMEGEN=1 on, 0 off) ----
+# ---- frame generation (controlled live via Frame generation Off / 2x in the in-game menu, default 2x) ----
 # the game at a locked 30, 60 shown: AMD FSR 3.1's frame interpolation on the 3D without its HUD, the HUD laid over
-# whole (speech bubbles and pickups slide with their own motion). Needs HOS_PERF_30=1.
-RX_VK_FRAMEGEN=1
+# whole (speech bubbles and pickups slide with their own motion). Set RX_VK_FRAMEGEN=0 only to hard-disable FG.
 RX_VK_FSR_FG=1
 RX_VK_FG_HUD=1
 RX_VK_FG_SNAP=1
 # low latency pacing: 1 shows each frame a few ms sooner
 RX_VK_FG_LOWLAT=1
-RX_VK_MIHAWKGEN=0
+# run FSR 3.1 frame interpolation on the PS5 async compute queue (saves ~4.5 ms/frame on the graphics queue)
+RX_VK_FG_ASYNC=1
 
 # ---- motion blur (yours: 0-100, 0 off) ----
 # a camera-shutter blur on the 3D (never the HUD), along each pixel's own motion, so a pan at 30 doesn't step.
@@ -39,13 +35,12 @@ RX_VK_MIHAWKGEN=0
 RX_VK_MBLUR=15
 
 # ---- picture ----
-# yours: sharpening of the 3D before the HUD, 0-100
-RX_VK_UP_SHARPEN=15
+# sharpening of the 3D before the HUD is controlled live by Sharpness in the in-game menu (longshot_options.ini, default 30)
 # the texture detail follows the upscaler's real resolution, a touch sharper than the game's own
 RX_VK_FSR_LOD=1
-RX_VK_DLSS_LOD_OFFSET=-1.5
-# rain, smoke, fire, sparks and water distortion kept by FSR 3.1's upscaling instead of averaged away (its reactive mask)
-RX_VK_REACTIVE=1
+RX_VK_DLSS_LOD_OFFSET=-1.2
+# water bodies, smoke, fire and sparks kept crisp under FSR 3.1 (controlled live by Reactive mask in the menu, default On)
+#RX_VK_REACTIVE=1
 # the game's handheld settings used docked too, for GPU and memory room: its LOD start distance (LodStartDistCoef),
 # its handheld foliage and undergrowth (HandheldAggressive) and its volume fog resolution (VolumeFogResScale).
 # yours: 0 for the docked ones (more GPU work and memory)
@@ -101,7 +96,7 @@ RX_VK_PIPE_WAIT_MS=6
 # 0: quiet log, worth 1-2%. Set to 1 (or remove the line) when you want a log to send with a problem.
 HOS_KLOG=0
 # the occlusion queries' own lines in that log (quiet while HOS_KLOG=0)
-RX_VK_OCC_LOG=1
+#RX_VK_OCC_LOG=1
 # when sending a log about hitches, also remove the # here: every frame over 45 ms gets a line of its own
 #RX_VK_SLOW_LOG=45
 

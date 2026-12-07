@@ -281,7 +281,7 @@ def faces_font(otf, faces, label_otf=None):
     return out.getvalue(), widths
 
 
-# ---- the textures with button icons (UI/Layout2Archive/Common.*.bntx: 878 textures, ASTC 4x4 and BC4, the Switch 2's block-linear
+# ---- the textures with button icons (UI/Layout2Archive/Common.*.bntx: 878 textures, ASTC 4x4 and BC4, the NS2's block-linear
 # layout). prompts/Common.bntx is the game's file, decompressed; prompts/<face>/textures.bin the blocks to write over it, for each
 # Switch button and each pad input it can be bound to (host/prompts.c writes those of the controls in use):
 #     "HPTX", u32 count, then count times: u8 Switch button (HOS_SW_*), u8 pad input (HOS_PAD_*), u16 0, u32 runs,
@@ -314,7 +314,7 @@ GUIDE_LINES = [(0, 0, 333, "zl"), (1, 0, 561, "minus"), (0, 0, 667, "lstick"), (
 
 
 def bntx_textures(b):
-    """{name: (BRTI offset, format, width, height, GOBs per block, data offset)} of a Switch 2 BNTX (platform "Ounc")"""
+    """{name: (BRTI offset, format, width, height, GOBs per block, data offset)} of a NS2 BNTX (platform "Ounc")"""
     count, = struct.unpack_from("<I", b, 0x24)
     info, = struct.unpack_from("<Q", b, 0x28)
     out = {}
@@ -332,7 +332,7 @@ def bntx_textures(b):
 
 
 def gob_offset(x, y, gobs, pitch):
-    """a byte's place in a block-linear texture (x in bytes, y in rows of blocks): the Switch 2's GOB, the Tegra X1's with
+    """a byte's place in a block-linear texture (x in bytes, y in rows of blocks): the NS2's GOB, the Tegra X1's with
     offset bits 5 and 6 swapped (gpu/render/rx_nvn.cpp bl_offset)"""
     a = (y // (8 * gobs)) * 512 * gobs * pitch + (x // 64) * 512 * gobs + (y % (8 * gobs) // 8) * 512
     return a + (((x & 63) >> 5) << 8 | ((y & 7) >> 2) << 7 | ((x & 31) >> 4) << 6 | ((y >> 1) & 1) << 5 | (y & 1) << 4 | (x & 15))

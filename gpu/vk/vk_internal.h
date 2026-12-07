@@ -445,6 +445,20 @@ void memory_meter_range(uint64_t guest, uint64_t size);
 bool memory_is_meter(uint64_t guest);
 /// (vk_replay.cpp) The GPU's progress on the recordings' timeline, and a wait for it to reach v
 uint64_t vk_timeline_completed();
+// ---- (2026-12-07, AC1) Frame generation on the async compute queue: RX_VK_FG_ASYNC=1 (off by default). The made frame's
+// work (AMD FSR 3.1's interpolation, the HUD's composite and tracking, the set's copies) runs on the compute family's queue beside
+// the next game frame, its inputs (the game's frame, the HUD-less frame, the HUD's layer) copied on the graphics queue first
+// (framegen_record's head). Same shaders, same inputs, same images: only the queue it runs on. vk_replay.cpp ----
+bool fg_async_env();       // (RX_VK_FG_ASYNC asked for: the compute family's queue is made, vk_main.cpp)
+bool fg_async_wanted();    // (asked for, the queue made, and nothing has failed: the images frame generation shares are CONCURRENT)
+void fg_async_share(VkImageCreateInfo& ci);   // (frame generation's images: shared by the graphics and compute families when wanted)
+bool fg_async_recording();   // (this thread is recording the compute queue's part now: no graphics-only access bits in barriers)
+/// (framegen_record) The graphics part ends here: the command buffer the rest is recorded in (the compute queue's, begun), or head
+/// itself when it stays on the graphics queue
+VkCommandBuffer fg_async_tail_begin(VkCommandBuffer head);
+/// (display thread, fv/fgdump writers) Until the compute queue has done frame generation's work up to value (0: the last
+/// submitted); false after timeout_ms
+bool fg_async_wait(uint64_t value, uint32_t timeout_ms = 200);
 /// A future submission completion covering images retired during replay; zero: no safe value.
 uint64_t vk_retirement_value();
 void vk_timeline_wait(uint64_t v);
@@ -594,6 +608,8 @@ extern std::atomic<int64_t> st_driver_out_of_memory;
 void prepare_left_workers_note();   // (longshot, vk_draw.cpp) predict_run or precompile_run left workers inside the driver
 bool prepare_left_workers();
 void fill_replay_table(MkwVkRenderer& t);     // vk_replay.cpp
+/// Runtime A/B switch RX_VK_CMD_FAST (read at draw_begin_recording): descriptor update templates, push-constant dedup, pass target serials, and vertex state slice.
+bool cmd_fast_on();
 
 } // namespace mkwvk
 
