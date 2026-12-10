@@ -179,6 +179,9 @@ inline bool g_stats_log = true;   // (RX_VK_RECORDER_STATS=0: no stats line ever
 /// (THREAD) RX_VK_RECORDER_OWN=1: a recording slot's own command pool resets and begins, and its descriptor pool's reset, at the
 /// slot's reuse, without the wait for the recorder (OwnSlot, below). Read when the mode is: tests change it
 inline bool g_own = false;
+/// (THREAD, longshot #3328) RX_VK_RECORDER_RETIRED: a pooled render target's image and views destroyed, when its memory is taken by
+/// size, without the wait for the recorder (Retired, below); on unless =0.
+inline std::atomic<bool> g_retired{false};
 /// (THREAD) RX_VK_RECORDER_IDLE=wait: with nothing to run the recorder spins 20 us, then waits on W itself (WaitOnAddress; the
 /// futex under host/posix's on Linux), and a publish wakes it; unset or spin: the spin above and a condition variable, as before.
 /// Read when the mode is; off again at the recorder's start without the two functions below: tests change it
@@ -232,6 +235,10 @@ inline int mode_init() {
         if (const char* s = getenv("RX_VK_RECORDER_STATS")) g_stats_log = atoi(s) != 0;
         if (const char* s = getenv("RX_VK_RECORDER_SPIN_US")) g_spin_ns = (uint64_t)std::max(1, atoi(s)) * 1000;
         g_own = env_on("RX_VK_RECORDER_OWN");
+        {   // (longshot #3328, RX_VK_RECORDER_RETIRED: on unless 0/off/false/no)
+            const char* re = getenv("RX_VK_RECORDER_RETIRED");
+            g_retired.store(!(re && env_value_off(re)), std::memory_order_relaxed);
+        }
         const char* idle = getenv("RX_VK_RECORDER_IDLE");
         g_idle_wait = idle && !strcmp(idle, "wait");
         {   // (RX_VK_RECORDER_PARTS: on unless 0/off/false/no)
@@ -244,7 +251,8 @@ inline int mode_init() {
         }
     }
     int was = -1;
-    if (!g_mode.compare_exchange_strong(was, m, std::memory_order_relaxed)) return was;   // (another thread read it first)
+    // (release: a thread that reads the mode through mode() sees the switches stored above; acquire when another thread read it first)
+    if (!g_mode.compare_exchange_strong(was, m, std::memory_order_release, std::memory_order_acquire)) return was;
     if (refused)   // (once: the thread that set the mode)
         ::mkwvk::logf("vk: RX_VK_RECORDER=%s refused: RX_VK_PARALLEL=%s records a command buffer on several threads (deferred "
                       "packets are the recording thread's own); the recorder is off",
@@ -275,7 +283,7 @@ inline int mode_init() {
     return m;
 }
 inline int mode() {
-    const int m = g_mode.load(std::memory_order_relaxed);
+    const int m = g_mode.load(std::memory_order_acquire);   // (mode_init's release: the switches it stored)
     return m >= 0 ? m : mode_init();
 }
 inline bool on() { return mode() != OFF; }
@@ -1141,6 +1149,28 @@ struct OwnSlot {
     OwnSlot& operator=(const OwnSlot&) = delete;
 };
 
+/// (THREAD, longshot #3328, RX_VK_RECORDER_RETIRED on) A pooled render target's image and views destroyed when a new target takes
+/// its memory by size (vk_texture.cpp pool_take_memory) without waiting for the recorder once past its ring mark.
+inline constinit thread_local bool t_retired = false;
+inline bool retired_on() {
+    return mode() == THREAD && g_retired.load(std::memory_order_relaxed) && !g_rec.broken.load(std::memory_order_relaxed);
+}
+constexpr bool retired_call(Bound k) { return k == B_vkDestroyImageView || k == B_vkDestroyImage; }
+inline uint64_t ring_mark() {
+    const Recorder* g = t_prod;
+    return g ? g->w : UINT64_MAX;
+}
+struct Retired {
+    const bool was = t_retired;
+    explicit Retired(uint64_t mark) {
+        const Recorder* g = t_prod;
+        t_retired = g_retired.load(std::memory_order_relaxed) && g && g->idle_at(mark);
+    }
+    ~Retired() { t_retired = was; }
+    Retired(const Retired&) = delete;
+    Retired& operator=(const Retired&) = delete;
+};
+
 /// (THREAD, parts) the longest a boundary's wait for the parts is (a fence or timeline wait, a fence's reset): a part's submit
 /// can wait behind a present holding the queue's lock; past this the call is made, as it was without the recorder
 constexpr uint64_t kSettleNs = 250000000;
@@ -1159,6 +1189,7 @@ inline void boundary_parts(Bound k) {
     }
     if (parts_unordered(k)) return;
     if (t_own_slot && own_slot_call(k)) return;   // (a slot's own resets: its part waited for, OwnSlot)
+    if (t_retired && retired_call(k)) return;   // (a pooled target's destroys, the recorder past its mark: Retired)
     if (t_settled && (k == B_vkQueuePresentKHR || k == B_vkAcquireNextImageKHR)) return;   // (the presenter: its copy's fence waited)
     if (t_dead_safe && (k == B_vkDestroyImageView || k == B_vkDestroyImage || k == B_vkDestroyBuffer ||
                         k == B_vkDestroyPipeline || k == B_vkFreeMemory || k == B_vmaDestroyImage || k == B_vmaDestroyBuffer))
@@ -1181,6 +1212,7 @@ inline void boundary(Bound k) {
         else if (g_parts.load(std::memory_order_relaxed)) boundary_parts(k);
         else if (unordered(k)) return;
         else if (t_own_slot && own_slot_call(k)) return;   // (RX_VK_RECORDER_OWN: a slot's own resets, OwnSlot)
+        else if (t_retired && retired_call(k)) return;   // (a pooled target's destroys, the recorder past its mark: Retired)
         else if (Recorder* g = t_prod) g->wait_idle(k);
     }
 }

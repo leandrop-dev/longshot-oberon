@@ -43,6 +43,7 @@
 #include "vk_jobs.h"
 #include "texture_budget.h"
 #include "texture_tiles.h"   // (longshot #1603)
+#include "sieve_evict.h"     // (longshot #2810)
 
 #include <span>
 
@@ -57,6 +58,8 @@
 #include "host_shaders/bc7_encoder_comp_spv.h"
 #include "bc_levels.h"
 #include "astc_bc_policy.h"
+#include "astc_kinds_file.h"   // (longshot #3259)
+#include "vk_paths.h"
 #include "static_shadow_map.h"   // (issue 1295, Longshot #1367: the static shadow map made smaller)
 #include "astc_reuse.h"
 #include "drawn_writeback.h"
@@ -66,6 +69,7 @@
 #include "linux_pressure.h"
 #include "evict_reason.h"
 #include "gpu_write_history.h"
+#include "tex_btree_get_fast.h"
 #include "wrote_regions.h"
 #include "keep_rendered.h"
 #include "target_overlap.h"
@@ -310,6 +314,7 @@ struct KeyHash {
     }
 };
 std::unordered_map<Key, std::unique_ptr<Texture>, KeyHash> textures;
+TexGetMemo tex_get_memo{};
 std::unordered_multimap<uint64_t, Texture*> by_gpu;
 // (longshot) The textures a pass has rendered into (first_render_frame set: texture_rendered adds one there, once), for the
 // dead targets' sweep at every present: a few hundred of the table's thousands (5,000 textures in Castle Town's market, which
@@ -379,6 +384,7 @@ struct Pooled {
     VmaAllocation allocation;
     std::unordered_map<uint64_t, VkImageView> views;
     uint64_t bytes, since, key;
+    uint64_t ring = UINT64_MAX;   // (longshot #3328: the recorder's ring when it came in: rec::Retired)
 };
 std::mutex pool_mu;
 // Global insertion order makes the oldest eligible victim available in constant time.
@@ -523,15 +529,18 @@ bool pool_take(uint64_t key, VkImage& image, VmaAllocation& allocation, std::uno
     return true;
 }
 void pool_destroy(Pooled& p) {
-    for (auto& kv : p.views)
-        if (kv.second) vkDestroyImageView(dev.device, kv.second, nullptr);
+    {
+        rec::Retired retired(p.ring);   // (longshot #3328: recorder past what named them when pooled: no wait for it)
+        for (auto& kv : p.views)
+            if (kv.second) vkDestroyImageView(dev.device, kv.second, nullptr);
+    }
     destroy_image(p.image, p.allocation);
     st_pool_destroyed++;
 }
 /// (texture_frame) a dead render target's image the GPU is done with, into the pool
 void pool_put(Dead& d) {
     std::lock_guard lk(pool_mu);
-    pool_by_age.push_back({d.image, d.allocation, std::move(d.view_map), d.bytes, frame_no, d.pool_key});
+    pool_by_age.push_back({d.image, d.allocation, std::move(d.view_map), d.bytes, frame_no, d.pool_key, rec::ring_mark()});
     target_pool[d.pool_key].push_back(std::prev(pool_by_age.end()));
     pool_bytes += d.bytes, pool_n++;
 }
@@ -655,7 +664,46 @@ struct Staging {
 uint64_t completed_value = 0;
 // (GPU writes into guest memory by buffers: GPU address -> (end, the submission that wrote it last))
 GpuWriteHistory gpu_wrote;
+GpuWriteHistoryBTree gpu_wrote_btree;
+int gpu_wrote_synced_mode = 0;   // (protected by gpu_wrote_mu)
 std::mutex gpu_wrote_mu;
+std::atomic<int> tex_btree_fast_mode{-1};
+int tex_btree_fast_last_begin_mode = -1;
+std::atomic<uint64_t> chk_checks{0}, chk_hits{0}, chk_tex_get_hits{0}, chk_mismatches{0};
+
+int parse_tex_btree_fast_env() {
+    const char* e = getenv("RX_VK_TEX_BTREE_GET_FAST");
+    if (!e || !*e) return 1;
+    if (std::strcmp(e, "check") == 0 || std::strcmp(e, "2") == 0) return 2;
+    return env_value_off(e) ? 0 : 1;
+}
+int tex_btree_fast_env_default() {
+    static const int env = parse_tex_btree_fast_env();
+    return env;
+}
+int tex_btree_fast_cur_mode() {
+    int m = tex_btree_fast_mode.load(std::memory_order_relaxed);
+    if (m < 0) {
+        m = tex_btree_fast_env_default();
+        tex_btree_fast_mode.store(m, std::memory_order_relaxed);
+    }
+    return m;
+}
+int tex_btree_fast_refresh_mode() {
+    const int m = std::clamp(tex_btree_fast_env_default(), 0, 2);
+    tex_btree_fast_mode.store(m, std::memory_order_relaxed);
+    return m;
+}
+void sync_gpu_wrote_mode_locked(int mode) {
+    if (gpu_wrote_synced_mode == mode) return;
+    if (gpu_wrote_synced_mode == 0 && mode != 0) gpu_wrote_btree.sync_from(gpu_wrote);
+    else if (gpu_wrote_synced_mode == 1 && mode != 1) gpu_wrote_btree.sync_to(gpu_wrote);
+    gpu_wrote_synced_mode = mode;
+}
+void sync_gpu_wrote_mode(int mode) {
+    std::lock_guard lk(gpu_wrote_mu);
+    sync_gpu_wrote_mode_locked(mode);
+}
 }  // namespace
 uint64_t gpu_wrote_into(const Texture& tex);
 void helper_thread_start() {
@@ -999,14 +1047,100 @@ int astc_block_alpha(const uint8_t* blk) {
     }
     return 0;
 }
+/// (longshot #3259) Shared XXH64 hash of raw ASTC storage bytes [gpu, gpu+total), memoized by (gpu, total) with
+/// memory_written_since: shared between astc_storage_alpha()'s persistent kinds cache and reuse_upload() so each
+/// texture's blocks are read and hashed at most once per upload. RX_VK_HASH_MEMO=0: unmemoized.
+struct RawHashMemo { uint64_t hash; uint32_t gen; };
+std::mutex raw_hash_mu;
+std::unordered_map<uint64_t, RawHashMemo> raw_hash_memo;   // (raw_hash_mu)
+std::atomic<int64_t> hash_memo_hits{0}, hash_memo_hit_bytes{0}, hash_memo_misses{0};
+uint64_t storage_raw_hash(uint64_t gpu, uint64_t total) {
+    static const bool memo_on = [] { const char* e = getenv("RX_VK_HASH_MEMO"); return !(e && env_value_off(e)); }();
+    const uint64_t guest = memo_on && gpu < (1ull << 40) ? gpu : 0;
+    uint64_t key = 0;
+    uint32_t gen0 = 0;
+    if (guest) {
+        key = guest * 0x9E3779B97F4A7C15ull ^ total * 0xC2B2AE3D27D4EB4Full;
+        gen0 = memory_generation();
+        std::lock_guard lk(raw_hash_mu);
+        auto it = raw_hash_memo.find(key);
+        if (it != raw_hash_memo.end() && !memory_written_since(guest, total, it->second.gen)) {
+            hash_memo_hits.fetch_add(1, std::memory_order_relaxed);
+            hash_memo_hit_bytes.fetch_add((int64_t)total, std::memory_order_relaxed);
+            return it->second.hash;
+        }
+    }
+    static thread_local std::vector<uint8_t> scratch;
+    astc_reuse::Hasher h;
+    // (Fixed 64 MiB chunk boundaries: astc_reuse::Hasher::add folds chunk length into xxh64, so splitting at variable
+    // gpu_ptr() avail boundaries produced different hashes for identical ASTC blocks at different pool alignments!)
+    for (uint64_t at = 0; at < total; at += 64ull << 20) {
+        const uint64_t n = std::min<uint64_t>(64ull << 20, total - at);
+        uint64_t avail = 0;
+        const uint8_t* p = host->gpu_ptr ? host->gpu_ptr(gpu + at, &avail) : nullptr;
+        if (p && avail >= n) {
+            h.add(p, n);
+        } else {
+            if (scratch.size() < n) scratch.resize((size_t)n);
+            if (!host->gpu_read(gpu + at, scratch.data(), n)) std::memset(scratch.data(), 0, (size_t)n);
+            h.add(scratch.data(), n);
+        }
+    }
+    const uint64_t v = h.h | 1;
+    if (guest) {
+        hash_memo_misses.fetch_add(1, std::memory_order_relaxed);
+        std::lock_guard lk(raw_hash_mu);
+        if (raw_hash_memo.size() > 200000) raw_hash_memo.clear();
+        raw_hash_memo[key] = {v, gen0};
+    }
+    return v;
+}
+// (longshot #3259) Persistent disk cache of ASTC alpha classifications (cache/longshot_astc_kinds.bin):
+// skips scanning ASTC blocks on subsequent runs. RX_VK_ASTC_KINDS_CACHE=0: in-memory only.
+std::mutex kinds_mu;
+astc_kinds_file::Map kinds_by_content;
+bool kinds_loaded = false;
+bool kinds_dirty = false;
+std::atomic<bool> kinds_saving{false};
+std::atomic<uint64_t> kinds_disk_hits{0}, kinds_disk_misses{0};
+bool kinds_cache_enabled() {
+    static const bool on = [] { const char* e = getenv("RX_VK_ASTC_KINDS_CACHE"); return !(e && env_value_off(e)); }();
+    return on;
+}
+void kinds_file_ensure_loaded() {
+    if (kinds_loaded || !kinds_cache_enabled()) return;
+    kinds_loaded = true;
+    const std::string p = cache_path("longshot_astc_kinds.bin");
+    if (astc_kinds_file::load(p.c_str(), &kinds_by_content))
+        logf("vk: ASTC kinds cache loaded: %zu entries from %s", kinds_by_content.size(), p.c_str());
+}
+void kinds_file_frame() {
+    if (!kinds_cache_enabled() || kinds_saving.load(std::memory_order_relaxed)) return;
+    astc_kinds_file::Map snap;
+    {
+        std::lock_guard lk(kinds_mu);
+        if (!kinds_dirty || kinds_by_content.empty()) return;
+        kinds_dirty = false;
+        snap = kinds_by_content;
+    }
+    if (kinds_saving.exchange(true, std::memory_order_acq_rel)) return;
+    const std::string p = cache_path("longshot_astc_kinds.bin");
+    std::thread([p, snap = std::move(snap)]() mutable {
+        astc_kinds_file::save(p.c_str(), snap);
+        kinds_saving.store(false, std::memory_order_release);
+    }).detach();
+}
+
 /// The texture's ASTC storage, read where it is: 1 alpha, 0 none, -1 not readable or no valid block
-/// (2026-12-02, ALPHA_CACHE + MT_ALPHA) 82.log L964 showed scanning a 57.8 MB 90-layer opaque terrain array
-/// (3.6M blocks) on 1 thread stalled texture_lookup for 77 ms, and re-scanned on every restore/remake. Cache by
-/// (gpu, size, content fingerprint) and scan >= 2 MB contiguous storages across 4 threads with atomic early-out.
+/// (2026-12-02, ALPHA_CACHE + MT_ALPHA + #3259 astc_kinds_file) Fast 4-sample in-memory lookup first; on miss,
+/// check persistent content-hash cache (cache/longshot_astc_kinds.bin, shared with reuse_upload's XXH64 memo)
+/// before running the 4-thread parallel block scan.
 int astc_storage_alpha(uint64_t gpu, uint64_t size) {
     uint64_t avail0 = 0;
     const uint8_t* p0 = host->gpu_ptr ? host->gpu_ptr(gpu, &avail0) : nullptr;
     uint64_t cache_key = 0;
+    static std::mutex alpha_mu;
+    static std::unordered_map<uint64_t, int> alpha_cache;
     if (p0 && avail0 >= size && size >= 64) {
         uint64_t h = gpu ^ (size * 0x9e3779b97f4a7c15ull);
         const uint64_t offs[4] = {0, 16, (size / 2) & ~uint64_t(15), (size - 32) & ~uint64_t(15)};
@@ -1017,13 +1151,30 @@ int astc_storage_alpha(uint64_t gpu, uint64_t size) {
             h = mix(h, w0 ^ (w1 * 0xbf58476d1ce4e5b9ull));
         }
         cache_key = h ? h : 1;
-        static std::mutex alpha_mu;
-        static std::unordered_map<uint64_t, int> alpha_cache;
         {
             std::lock_guard lk(alpha_mu);
             if (const auto it = alpha_cache.find(cache_key); it != alpha_cache.end()) return it->second;
         }
-        int res = -1;
+    }
+    uint64_t content_key = 0;
+    if (size >= 16 && kinds_cache_enabled()) {
+        content_key = mix(storage_raw_hash(gpu, size), size);
+        std::lock_guard lk(kinds_mu);
+        kinds_file_ensure_loaded();
+        if (const auto it = kinds_by_content.find(content_key); it != kinds_by_content.end()) {
+            const int cached = (int)it->second;
+            kinds_disk_hits.fetch_add(1, std::memory_order_relaxed);
+            if (cache_key) {
+                std::lock_guard lk2(alpha_mu);
+                if (alpha_cache.size() > 65536) alpha_cache.clear();
+                alpha_cache.emplace(cache_key, cached);
+            }
+            return cached;
+        }
+        kinds_disk_misses.fetch_add(1, std::memory_order_relaxed);
+    }
+    int res = -1;
+    if (p0 && avail0 >= size && size >= 64) {
         const uint64_t nblk = size / 16;
         if (size >= (2u << 20)) {
             const uint32_t nt = std::clamp(std::thread::hardware_concurrency() / 2, 2u, 4u);
@@ -1054,35 +1205,46 @@ int astc_storage_alpha(uint64_t gpu, uint64_t size) {
             }
             if (res < 0) res = valid ? 0 : -1;
         }
-        if (res >= 0) {
+    } else {
+        uint64_t valid = 0;
+        std::vector<uint8_t> tmp;
+        for (uint64_t at = 0; at < size;) {
+            uint64_t avail = 0;
+            const uint8_t* p = host->gpu_ptr ? host->gpu_ptr(gpu + at, &avail) : nullptr;
+            uint64_t n = std::min<uint64_t>(size - at, 1ull << 20);
+            if (p && avail >= 16) {
+                n = std::min(n, avail) & ~15ull;
+            } else {
+                tmp.resize((size_t)n);
+                if (!host->gpu_read(gpu + at, tmp.data(), n)) return -1;
+                p = tmp.data();
+            }
+            if (!n) return -1;
+            for (uint64_t k = 0; k + 16 <= n; k += 16) {
+                const int a = astc_block_alpha(p + k);
+                if (a >= 0) valid++;
+                if (a > 0) { res = 1; break; }
+            }
+            if (res == 1) break;
+            at += n;
+        }
+        if (res < 0) res = valid ? 0 : -1;
+    }
+    if (res >= 0) {
+        if (cache_key) {
             std::lock_guard lk(alpha_mu);
             if (alpha_cache.size() > 65536) alpha_cache.clear();
             alpha_cache.emplace(cache_key, res);
         }
-        return res;
-    }
-    uint64_t valid = 0;
-    std::vector<uint8_t> tmp;
-    for (uint64_t at = 0; at < size;) {
-        uint64_t avail = 0;
-        const uint8_t* p = host->gpu_ptr ? host->gpu_ptr(gpu + at, &avail) : nullptr;
-        uint64_t n = std::min<uint64_t>(size - at, 1ull << 20);
-        if (p && avail >= 16) {
-            n = std::min(n, avail) & ~15ull;
-        } else {
-            tmp.resize((size_t)n);
-            if (!host->gpu_read(gpu + at, tmp.data(), n)) return -1;
-            p = tmp.data();
+        if (content_key) {
+            std::lock_guard lk(kinds_mu);
+            if (kinds_by_content.size() < astc_kinds_file::kMax) {
+                kinds_by_content[content_key] = (uint16_t)res;
+                kinds_dirty = true;
+            }
         }
-        if (!n) return -1;
-        for (uint64_t k = 0; k + 16 <= n; k += 16) {
-            const int a = astc_block_alpha(p + k);
-            if (a >= 0) valid++;
-            if (a > 0) return 1;
-        }
-        at += n;
     }
-    return valid ? 0 : -1;
+    return res;
 }
 std::atomic<uint64_t> bc1_made{0}, bc_wide_made{0}, bc1_scan_ns{0};
 } // namespace
@@ -1928,6 +2090,23 @@ bool upload_unswizzle_gpu(Texture& tex, uint64_t total, const Ranges* dirty) {
     default: return false;
     }
     if (!unswizzle_ready()) return false;
+    // (longshot #3259) Below RX_VK_UNSWIZZLE_IMPORT_MB (0 on PS5 because CPU unswizzle of 6.9 MB took 76.6 ms on Zen 2
+    // and RX_VK_DEAD_IMPORTS retires idle imports; 64 MB on PC), skip GPU unswizzle when the pool is not yet imported.
+    static const uint64_t import_below = [] {
+        const char* e = getenv("RX_VK_UNSWIZZLE_IMPORT_MB");
+#ifdef __PROSPERO__
+        return (uint64_t)(e ? std::max(0, atoi(e)) : 0) << 20;
+#else
+        return (uint64_t)(e ? std::max(0, atoi(e)) : 64) << 20;
+#endif
+    }();
+    if (total < import_below && tex.gpu < (1ull << 40) && !memory_guest_imported(tex.gpu, tex.gpu + total)) {
+        static std::atomic<int> logged{0};
+        if (logged++ < 20)
+            logf("vk: unswizzle on the CPU, pool not imported: %ux%u x%u NVN %#x, %.1f MB", tex.width, tex.height, tex.layers,
+                 tex.nvn_format, total / 1048576.0);
+        return false;
+    }
     const BufferRef src = gpu_buffer(tex.gpu, total);
     const uint64_t align = std::max<uint64_t>(dev.props.limits.minStorageBufferOffsetAlignment, 16);
     if (!src || (src.offset % align)) return false;
@@ -2042,8 +2221,19 @@ bool upload_unswizzle_bc_gpu(Texture& tex, uint64_t total, const Ranges* dirty) 
     if (total < (2u << 20) || tex.block_w != 4 || tex.block_h != 4 || (tex.bpb != 8 && tex.bpb != 16)) return false;
     if (!unswizzle_bc_ready()) return false;
     const uint64_t bc_out_bytes = (uint64_t)(kBcDim / 4) * (kBcDim / 4) * bc_layers() * 16;
-    const BufferRef src = gpu_buffer(tex.gpu, total);
     const uint64_t align = std::max<uint64_t>(dev.props.limits.minStorageBufferOffsetAlignment, 16);
+    // (251.log L5956: calling gpu_buffer() on unimported 2-16 MB native BC arrays triggered 10-38 ms synchronous
+    // import_pool + [ps5] guest commit stalls on camera turns. Read in place if already imported, else stage ~0.5 ms.)
+    BufferRef src = total <= (16ull << 20) ? gpu_buffer_if_imported(tex.gpu, total) : gpu_buffer(tex.gpu, total);
+    if (!src && total <= (16ull << 20)) {
+        Staging st = staging(total, align);
+        if (st.buffer) {
+            std::vector<uint8_t> scratch;
+            std::memcpy(st.data, guest_bytes(tex.gpu, total, scratch), (size_t)total);
+            flush_mapped_range(st.allocation, st.offset, total);
+            src = {st.buffer, st.offset, total};
+        }
+    }
     if (!src || (src.offset % align)) return false;
     for (uint32_t level = 0; level < tex.levels; level++) {
         const LevelGeo g = level_geo(tex, level);
@@ -2113,6 +2303,14 @@ bool upload_unswizzle_bc_gpu(Texture& tex, uint64_t total, const Ranges* dirty) 
 uint64_t st_made;          // (textures made)
 int64_t st_unswizzle_bytes, st_unswizzle_ns;   // (the CPU's unswizzling)
 std::map<uint64_t, std::pair<uint64_t, uint32_t>> gpu_owned;   // GPU address -> (end, memory generation then)
+GpuOwnedBTree gpu_owned_btree;
+int gpu_owned_synced_mode = 0;
+void sync_gpu_owned_mode(int mode) {
+    if (gpu_owned_synced_mode == mode) return;
+    if (gpu_owned_synced_mode == 0 && mode != 0) gpu_owned_btree.sync_from(gpu_owned);
+    else if (gpu_owned_synced_mode == 1 && mode != 1) gpu_owned_btree.sync_to(gpu_owned);
+    gpu_owned_synced_mode = mode;
+}
 thread_local uint64_t tl_watch_prog;
 /// (RX_VK_VERIFY_DIM=WxH: the guest memory of textures that size, hashed when uploaded and every 300 frames: a change
 /// the write tracking did not report is logged as a missed write)
@@ -2260,6 +2458,25 @@ uint32_t gpu_owned_since(uint64_t gpu, uint64_t n) {
     return covered >= n && since != UINT32_MAX ? std::max(since, 1u) : 0;
 }
 
+uint32_t gpu_owned_since_active(uint64_t gpu, uint64_t n) {
+    const int mode = tex_btree_fast_cur_mode();
+    sync_gpu_owned_mode(mode);
+    if (mode == 0) return gpu_owned_since(gpu, n);
+    if (mode == 1) return static_cast<uint32_t>(gpu_owned_btree.owned_since(gpu, n));
+    const uint32_t leg = gpu_owned_since(gpu, n);
+    const uint32_t fst = static_cast<uint32_t>(gpu_owned_btree.owned_since(gpu, n));
+    chk_checks.fetch_add(1, std::memory_order_relaxed);
+    if (fst) chk_hits.fetch_add(1, std::memory_order_relaxed);
+    if (fst != leg) {
+        chk_mismatches.fetch_add(1, std::memory_order_relaxed);
+        static int logged;
+        if (logged++ < 20)
+            logf("vk: tex_btree_get_fast gpu_owned_since mismatch [%#llx, +%#llx): fast=%u legacy=%u",
+                 (unsigned long long)gpu, (unsigned long long)n, fst, leg);
+    }
+    return leg;
+}
+
 // (longshot, smoothness) What a frame's uploads cost by the way they went: when a frame's uploads take over 50 ms (the stutters at
 // area loads and in walking, 180-360 ms frames of 250-450 MB: Discord and the frame trace, 2026-11-09), one log line of the routes
 // (ASTC on the GPU, unswizzled on the GPU, on the CPU), their count, MB and ms, and the slowest textures
@@ -2366,41 +2583,8 @@ void reuse_released(const nvn_tex* t) {
 // generation is taken before the hash, so a write during it makes the memo older than the bytes, never newer: the guard the
 // texture dirty checks already trust (memory_written_since). Bounded: cleared past 200,000 entries (~10 MB at most).
 // RX_VK_HASH_MEMO=0: off
-struct HashMemo { uint64_t hash; uint32_t gen; };
-std::mutex hash_memo_mu;
-std::unordered_map<uint64_t, HashMemo> hash_memo;   // (hash_memo_mu)
-std::atomic<int64_t> hash_memo_hits{0}, hash_memo_hit_bytes{0}, hash_memo_misses{0};
 uint64_t blocks_hash_memoized(const Texture& tex, uint64_t total) {   // (the storage the CPU route reads, as submitted)
-    static const bool memo_on = [] { const char* e = getenv("RX_VK_HASH_MEMO"); return !(e && env_value_off(e)); }();
-    const uint64_t guest = memo_on && tex.gpu < (1ull << 40) ? tex.gpu : 0;
-    uint64_t key = 0;
-    uint32_t gen0 = 0;
-    if (guest) {
-        key = guest * 0x9E3779B97F4A7C15ull ^ total * 0xC2B2AE3D27D4EB4Full ^ ((uint64_t)tex.nvn_format << 48) ^
-              ((uint64_t)tex.width << 32) ^ ((uint64_t)tex.height << 16) ^ ((uint64_t)tex.layers << 8) ^ tex.levels;
-        gen0 = memory_generation();
-        std::lock_guard lk(hash_memo_mu);
-        auto it = hash_memo.find(key);
-        if (it != hash_memo.end() && !memory_written_since(guest, total, it->second.gen)) {
-            hash_memo_hits.fetch_add(1, std::memory_order_relaxed);
-            hash_memo_hit_bytes.fetch_add((int64_t)total, std::memory_order_relaxed);
-            return it->second.hash;
-        }
-    }
-    static thread_local std::vector<uint8_t> scratch;
-    astc_reuse::Hasher h;
-    for (uint64_t at = 0; at < total; at += 64ull << 20) {
-        const uint64_t n = std::min<uint64_t>(64ull << 20, total - at);
-        h.add(guest_bytes(tex.gpu + at, n, scratch), n);
-    }
-    const uint64_t v = h.h | 1;
-    if (guest) {
-        hash_memo_misses.fetch_add(1, std::memory_order_relaxed);
-        std::lock_guard lk(hash_memo_mu);
-        if (hash_memo.size() > 200000) hash_memo.clear();   // (a bound)
-        hash_memo[key] = {v, gen0};
-    }
-    return v;
+    return storage_raw_hash(tex.gpu, total);
 }
 /// A new decoded ASTC texture's blocks hashed (its first upload, whole), and the image of a finalized one with the same blocks
 /// and shape copied into it: true when it was. One uploaded again keeps no hash, and is not listed when finalized
@@ -2623,7 +2807,9 @@ bool upload_inner(Texture& tex, const Ranges* dirty) {
     }
     if (tex.astc) {
         tex.blocks_hash = 0;
-        if (!dirty && !tex.uploaded && reuse_on() && reuse_upload(tex, total)) return up_route = UP_ASTC, true;
+        // (252.log: temporary TP1 first_small 128px turn thumbnails only decode their small tail and are replaced seconds
+        // later; skip full-storage reuse_upload hashing on them so 180-degree turns don't hash/fault skipped top mips.)
+        if (!dirty && !tex.uploaded && !tex.first_small && reuse_on() && reuse_upload(tex, total)) return up_route = UP_ASTC, true;
     }
     if (tex.astc && (up_route = UP_ASTC, upload_astc_gpu(tex, total, dirty))) return true;
     up_route = UP_CPU;
@@ -3172,7 +3358,10 @@ void vw_forget(const Texture& t);   // (below: a destroyed texture leaves the li
 void forget_gpu(Texture* tex) {
     {
         std::lock_guard lk(gpu_wrote_mu);
-        gpu_wrote.forget(tex->id, tex->gpu, tex->gpu + tex->guest_size);
+        const int mode = tex_btree_fast_cur_mode();
+        sync_gpu_wrote_mode_locked(mode);
+        if (mode != 1) gpu_wrote.forget(tex->id, tex->gpu, tex->gpu + tex->guest_size);
+        if (mode != 0) gpu_wrote_btree.forget(tex->id, tex->gpu, tex->gpu + tex->guest_size);
     }
     vw_forget(*tex);
     reuse_drop(*tex);
@@ -3305,12 +3494,14 @@ Texture* create(const Key& key, const nvn_tex* t, VkFormat vf, bool astc, int bw
         const bool small_mips = low_vram_texture_mips();
         static const char* dim_env = getenv("RX_VK_TEX_MAX_DIM");
 #ifdef __PROSPERO__
-        // (base PS5) at most 1024: RX_VK_TEX_MAX_DIM=2048 took the whole console down (2026-11-18), and 1024 is what the
-        // console's memory was measured with (host/hos_main.c: at 1024 Castle Town runs; above it the system runs out)
+        // (base PS5) at most 1536: RX_VK_TEX_MAX_DIM=2048 took the whole console down (2026-11-18). With BC1/BC7,
+        // SIEVE, and RX_VK_DEAD_IMPORTS (250.log: 869-2205 MB free), 1536 safely unlocks the two 1365x1365x90 terrain
+        // material arrays (+237 MB total, loaded once and resident) while still blocking 2048+. Default remains 1024
+        // when unset; title/longshot_env.txt opts into 1536.
         static const uint32_t max_dim = [] {
             const uint32_t want = dim_env ? (uint32_t)atoi(dim_env) : 1024u;
-            if (want > 1024u) logf("vk: RX_VK_TEX_MAX_DIM=%u is over the console's 1024: 1024 used", want);
-            return std::min(want ? want : 1024u, 1024u);
+            if (want > 1536u) logf("vk: RX_VK_TEX_MAX_DIM=%u is over the console's 1536: 1536 used", want);
+            return std::min(want ? want : 1024u, 1536u);
         }();
 #else
         const uint32_t max_dim = dim_env ? (uint32_t)atoi(dim_env) : small_mips ? 1024 : 2048;
@@ -3475,10 +3666,15 @@ Texture* create(const Key& key, const nvn_tex* t, VkFormat vf, bool astc, int bw
         return nullptr;
     }
     x.samples = d.samples > 1 ? (VkSampleCountFlagBits)d.samples : VK_SAMPLE_COUNT_1_BIT;
-    {   // (decoded ASTC as BC3: 2D, at most the scratch's size; from blocks of 6 x 6 texels up (2.25 bits a texel or
-        // less: BC3's 8 keep what they have) from 2 MB as RGBA8 (RX_VK_ASTC_BC_MB), the finer ones (UI, characters)
-        // only from 64 MB)
-        static const uint64_t low = (uint64_t)(getenv("RX_VK_ASTC_BC_MB") ? atoi(getenv("RX_VK_ASTC_BC_MB")) : 2) << 20;
+    {   // (decoded ASTC as BC1/BC3/BC7: 2D, at most the scratch's size; #3259: 1 MB default on PS5 so 512x512+ ASTC
+        // textures compress to BC1/BC7 while tiny 64x64-256x256 textures avoid 8-mip BC7 encode + 24-barrier storms
+        // that caused 40-107 ms GPU slot-wait hitches in 250.log; 0 MB on PC)
+#ifdef __PROSPERO__
+        constexpr int kDefaultAstcBcMb = 1;
+#else
+        constexpr int kDefaultAstcBcMb = 0;
+#endif
+        static const uint64_t low = (uint64_t)(getenv("RX_VK_ASTC_BC_MB") ? std::max(0, atoi(getenv("RX_VK_ASTC_BC_MB"))) : kDefaultAstcBcMb) << 20;
         // (issue 519: on a card the driver gives under 6 GB, the finer ones too. An RTX 3050 Laptop (4 GB, 3.3 allowed)
         // held 1.75 GB of decoded ASTC in Goron City, drawn every frame: 5.6 GB used of 3.3, paged, 4 fps. As BC3, a
         // quarter. Now 8 GB cards and integrated GPUs too: astc_bc_policy.h. RX_VK_ASTC_BC_ALL=1 or 0 says so on any card)
@@ -3517,7 +3713,12 @@ Texture* create(const Key& key, const nvn_tex* t, VkFormat vf, bool astc, int bw
             return false;
         }();
         static const bool rgba8_instead = env_on("RX_VK_UNEVEN_RGBA8");
-        const bool bc_candidate = astc && !(x.skip && x.layers == 1) && x.type == VK_IMAGE_TYPE_2D &&
+        // (longshot #3259, RX_VK_ASTC_BC_TRIMMED=1 default) Keep single-layer mip-trimmed ASTC textures as BC1/BC3/BC7
+        // instead of blowing them up 4x-8x as uncompressed RGBA8 (especially impactful on PS5 under memory-pressure trim).
+        static const bool bc_trimmed = [] { const char* e = getenv("RX_VK_ASTC_BC_TRIMMED"); return !(e && env_value_off(e)); }();
+        // (251.log L1139: temporary TP1 first_small 128px turn thumbnails are ~85 KB as RGBA8 and replaced seconds later;
+        // skipping BC encode on them avoids 8-mip BC7/BC1 encode + 24-barrier GPU stalls during sudden 180-degree turns.)
+        const bool bc_candidate = astc && !x.first_small && (bc_trimmed || !(x.skip && x.layers == 1)) && x.type == VK_IMAGE_TYPE_2D &&
                                   x.samples == VK_SAMPLE_COUNT_1_BIT && x.width <= kBcDim && x.height <= kBcDim &&
                                   px * x.layers * 4 >= min_bytes;
         if (bc_candidate && uneven && amd_fix) {
@@ -3779,7 +3980,10 @@ Texture* create(const Key& key, const nvn_tex* t, VkFormat vf, bool astc, int bw
     by_gpu.emplace(p->gpu, p);
     {
         std::lock_guard lk(gpu_wrote_mu);
-        gpu_wrote.watch(p->id, p->gpu, p->gpu + p->guest_size);
+        const int mode = tex_btree_fast_cur_mode();
+        sync_gpu_wrote_mode_locked(mode);
+        if (mode != 1) gpu_wrote.watch(p->id, p->gpu, p->gpu + p->guest_size);
+        if (mode != 0) gpu_wrote_btree.watch(p->id, p->gpu, p->gpu + p->guest_size);
     }
     watch_tex(p, "made");
     if (remade_log_on()) {   // (one evicted not long ago, made again)
@@ -3888,6 +4092,12 @@ void texture_begin_recording(VkCommandBuffer upload, uint64_t value) {
     if (value != rec_value) epoch++;   // (a submission's parts check a texture's memory once: nothing is collected between)
     rec_value = value;
     up_used = false;
+    const int fast_mode = tex_btree_fast_refresh_mode();
+    if (fast_mode != tex_btree_fast_last_begin_mode) {
+        sync_gpu_wrote_mode(fast_mode);
+        sync_gpu_owned_mode(fast_mode);
+        tex_btree_fast_last_begin_mode = fast_mode;
+    }
     memory_table_begin();
     memory_rb_recording_begun();   // (which readback pages its uploads may refresh: memory_rb_refresh)
 }
@@ -3955,9 +4165,58 @@ Texture* texture_live(uint64_t gpu, uint32_t id) {
         if (it->second && it->second->id == id) return it->second;
     return nullptr;
 }
+namespace {
+inline bool texture_touch_quick_inline(Texture* tex, bool for_sampling) {
+    if (tex->freed_listed || tex->reuse_retire) return false;   // (texture_touch takes it out of the reuse list)
+    sieve_evict::touch(tex->sieve_visited, tex->last_frame, frame_no);   // (the same values whichever thread stores them)
+    tex->last_value = rec_value;
+    if (!for_sampling) return true;
+    if (tex->gpu_written && !tex->released && !tex->only_cleared) return true;
+    if (tex->upload_value == rec_value && tex->upload_seg > tl_seg) return false;
+    return tex->uploaded && tex->checked_epoch == epoch;
+}
+}  // namespace
+
 Texture* texture_get(const nvn_tex* t, bool for_sampling) {
     PROF_HOT(PROF_TEXGET);
     if (!t || !t->gpu || t->d.target == NVN_TEXTURE_TARGET_BUFFER) return nullptr;
+    const int mode = tex_btree_fast_cur_mode();
+    TexGetKey mk{};
+    bool can_memo = false;
+    if (mode != 0) {
+        const bool linear = nvn_tex_is_linear(&t->d);
+        const int clamped_samples = std::max(1, t->d.samples);
+        can_memo = static_cast<uint32_t>(t->d.format) <= 0xFFFFu &&
+                   static_cast<uint32_t>(t->d.target) <= 0xFFFFu &&
+                   clamped_samples <= 0xFF &&
+                   (linear || (t->L.tileH <= 0xFFu && t->L.tileD <= 0xFFu));
+        if (can_memo) {
+            mk.gpu = t->gpu;
+            mk.width = t->d.width;
+            mk.height = t->d.height;
+            mk.depth = t->d.depth;
+            mk.levels = t->d.levels;
+            mk.stride = linear ? t->d.stride : 0;
+            mk.format = static_cast<uint16_t>(t->d.format);
+            mk.target = static_cast<uint16_t>(t->d.target);
+            mk.samples = static_cast<uint8_t>(clamped_samples);
+            mk.tile_h = linear ? 0 : static_cast<uint8_t>(t->L.tileH);
+            mk.tile_d = linear ? 0 : static_cast<uint8_t>(t->L.tileD);
+            mk.is_linear = linear ? ((t->d.flags & 0x40) ? 2 : 1) : 0;
+        }
+        if (mode == 1 && can_memo) {
+            if (Texture* hit = tex_get_memo.lookup(mk, destroy_gens.generation())) {
+                static const bool cpu_over_gpu = env_on("RX_VK_CPU_OVER_GPU");
+                static const bool reupload_dim = [] {
+                    unsigned rw = 0, rh = 0;
+                    const char* e = getenv("RX_VK_REUPLOAD_DIM");
+                    return e && sscanf(e, "%ux%u", &rw, &rh) == 2 && rw > 0;
+                }();
+                if (!cpu_over_gpu && !reupload_dim && texture_touch_quick_inline(hit, for_sampling)) return hit;
+                return texture_touch(hit, for_sampling);
+            }
+        }
+    }
     const VkFormatInfo fi = vk_format(t->d.format);
     if (fi.format == VK_FORMAT_UNDEFINED) {
         static int seen[256];
@@ -4000,6 +4259,25 @@ Texture* texture_get(const nvn_tex* t, bool for_sampling) {
         }
     } else {
         tex = it->second.get();
+    }
+    if (mode != 0 && can_memo) {
+        const uint64_t dgen = destroy_gens.generation();
+        if (mode == 2) {
+            Texture* memo_tex = tex_get_memo.lookup(mk, dgen);
+            chk_checks.fetch_add(1, std::memory_order_relaxed);
+            if (memo_tex) {
+                chk_hits.fetch_add(1, std::memory_order_relaxed);
+                chk_tex_get_hits.fetch_add(1, std::memory_order_relaxed);
+                if (memo_tex != tex) {
+                    chk_mismatches.fetch_add(1, std::memory_order_relaxed);
+                    static int logged;
+                    if (logged++ < 20)
+                        logf("vk: tex_btree_get_fast TexGetMemo mismatch gpu=%#llx: memo=%p actual=%p",
+                             (unsigned long long)t->gpu, (const void*)memo_tex, (const void*)tex);
+                }
+            }
+        }
+        tex_get_memo.store(mk, tex, dgen);
     }
     return texture_touch(tex, for_sampling);
 }
@@ -4071,8 +4349,9 @@ bool upload_defer(const Texture& tex) {
     return true;
 }
 }  // namespace
+#define gpu_owned_since gpu_owned_since_active
 Texture* texture_touch(Texture* tex, bool for_sampling) {
-    tex->last_frame = frame_no;
+    sieve_evict::touch(tex->sieve_visited, tex->last_frame, frame_no);
     tex->last_value = rec_value;
     if (tex->freed_listed || tex->reuse_retire) reuse_drop(*tex);
     if (!for_sampling) return tex;
@@ -4376,6 +4655,8 @@ Texture* texture_touch(Texture* tex, bool for_sampling) {
     return tex;
 }
 
+#undef gpu_owned_since
+
 VkImageView texture_view(Texture* tex, const nvn_tex* t, const nvn_view* v, VkImageViewType type, ViewUse use,
                          VkFormat* format_out, VkFormat force_format) {
     if (!tex) return VK_NULL_HANDLE;
@@ -4597,7 +4878,9 @@ void copy_block_attachment(VkCommandBuffer cmd, const Texture& tex, VkImage bloc
 bool texture_copy_into_bc(VkCommandBuffer cmd, Texture* src, uint32_t src_level, uint32_t src_layer, int sx, int sy,
                           Texture* dst, uint32_t dst_level, uint32_t dst_layer, int dx, int dy, uint32_t w, uint32_t h,
                           uint32_t layers) {
-    if (!src || !dst || !dst->bc || !src->astc || src->bc || !bc_ready() || w > kBcDim || h > kBcDim || (dx & 3) || (dy & 3))
+    if (!src || !dst || !dst->bc || !src->astc || !bc_ready() || w > kBcDim || h > kBcDim || (dx & 3) || (dy & 3))
+        return false;
+    if (src->bc && !(format_props(src->format).optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_SRC_BIT))
         return false;
     // (longshot-amd) into a resized BC3 image only whole levels, resized as their upload is
     const uint32_t ow = std::max(1u, dst->width >> dst_level), oh = std::max(1u, dst->height >> dst_level);
@@ -4619,9 +4902,21 @@ bool texture_copy_into_bc(VkCommandBuffer cmd, Texture* src, uint32_t src_level,
     for (uint32_t l0 = 0; l0 < layers; l0 += bc_layers()) {
         const uint32_t n = std::min(bc_layers(), layers - l0);
         full_barrier(cmd);
-        const VkImageCopy cp{{VK_IMAGE_ASPECT_COLOR_BIT, src_level, src_layer + l0, n}, {sx, sy, 0},
-                             {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, n}, {0, 0, 0}, {w, h, 1}};
-        vkCmdCopyImage(cmd, src->image, VK_IMAGE_LAYOUT_GENERAL, bc_scratch, VK_IMAGE_LAYOUT_GENERAL, 1, &cp);
+        if (src->bc) {   // (BC1 <-> BC3/BC7 copy: decompress source blocks into RGBA8 scratch via blit, then re-encode)
+            VkImageBlit bl{};
+            bl.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, src_level, src_layer + l0, n};
+            bl.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, n};
+            bl.srcOffsets[0] = {sx, sy, 0};
+            bl.srcOffsets[1] = {sx + (int32_t)w, sy + (int32_t)h, 1};
+            bl.dstOffsets[0] = {0, 0, 0};
+            bl.dstOffsets[1] = {(int32_t)w, (int32_t)h, 1};
+            vkCmdBlitImage(cmd, src->image, VK_IMAGE_LAYOUT_GENERAL, bc_scratch, VK_IMAGE_LAYOUT_GENERAL, 1, &bl,
+                           VK_FILTER_NEAREST);
+        } else {
+            const VkImageCopy cp{{VK_IMAGE_ASPECT_COLOR_BIT, src_level, src_layer + l0, n}, {sx, sy, 0},
+                                 {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, n}, {0, 0, 0}, {w, h, 1}};
+            vkCmdCopyImage(cmd, src->image, VK_IMAGE_LAYOUT_GENERAL, bc_scratch, VK_IMAGE_LAYOUT_GENERAL, 1, &cp);
+        }
         if (dst->bc_resized)
             bc_encode_resized(cmd, w, h, ow, oh, n, *dst, dst_level, dst_layer + l0);
         else
@@ -5237,7 +5532,10 @@ static void note_drawn_storage(Texture* tex) {
     if (tex->gpu_written && !tex->released && tex->gpu_draw_value == rec_value &&
         tex->gpu_draw_segment == tl_seg && !wrote_regions::any(tex->gpu, end)) return;
     std::lock_guard lk(gpu_wrote_mu);
-    gpu_wrote.drew(tex->id, tex->gpu, end, rec_value, tl_seg);
+    const int mode = tex_btree_fast_cur_mode();
+    sync_gpu_wrote_mode_locked(mode);
+    if (mode != 1) gpu_wrote.drew(tex->id, tex->gpu, end, rec_value, tl_seg);
+    if (mode != 0) gpu_wrote_btree.drew(tex->id, tex->gpu, end, rec_value, tl_seg);
     tex->gpu_draw_value = rec_value;
     tex->gpu_draw_segment = tl_seg;
 }
@@ -5283,13 +5581,7 @@ void texture_written(Texture* tex, const char* why) {
 
 
 bool texture_touch_quick(Texture* tex, bool for_sampling) {
-    if (tex->freed_listed || tex->reuse_retire) return false;   // (texture_touch takes it out of the reuse list)
-    tex->last_frame = frame_no;   // (the same values whichever thread stores them)
-    tex->last_value = rec_value;
-    if (!for_sampling) return true;
-    if (tex->gpu_written && !tex->released && !tex->only_cleared) return true;
-    if (tex->upload_value == rec_value && tex->upload_seg > tl_seg) return false;
-    return tex->uploaded && tex->checked_epoch == epoch;
+    return texture_touch_quick_inline(tex, for_sampling);
 }
 void texture_gpu_wrote(uint64_t gpu, uint64_t size) {
     if (!gpu || !size) return;
@@ -5313,7 +5605,10 @@ void texture_gpu_wrote(uint64_t gpu, uint64_t size) {
     }
     wrote_regions::mark(lo, hi);   // (before the map has it: gpu_wrote_into asks the regions first, without the lock)
     std::lock_guard lk(gpu_wrote_mu);
-    gpu_wrote.record(lo, hi, rec_value, tl_seg);
+    const int mode = tex_btree_fast_cur_mode();
+    sync_gpu_wrote_mode_locked(mode);
+    if (mode != 1) gpu_wrote.record(lo, hi, rec_value, tl_seg);
+    if (mode != 0) gpu_wrote_btree.record(lo, hi, rec_value, tl_seg);
 }
 /// A completed buffer write into the texture's storage since its last successful upload.
 uint64_t gpu_wrote_into(const Texture& tex) {
@@ -5322,7 +5617,29 @@ uint64_t gpu_wrote_into(const Texture& tex) {
     // here: the lock and the walk were 0.6 % of the replay thread on a Steam Deck. wrote_regions.h)
     if (!wrote_regions::any(lo, hi)) return 0;
     std::lock_guard lk(gpu_wrote_mu);
-    const uint64_t newest = gpu_wrote.newest(lo, hi, tex.gpu_written ? tex.id : 0);
+    const int mode = tex_btree_fast_cur_mode();
+    sync_gpu_wrote_mode_locked(mode);
+    const uint32_t drawn_id = tex.gpu_written ? tex.id : 0;
+    uint64_t newest = 0;
+    if (mode == 0) {
+        newest = gpu_wrote.newest(lo, hi, drawn_id);
+    } else if (mode == 1) {
+        newest = gpu_wrote_btree.newest(lo, hi, drawn_id);
+    } else {
+        const uint64_t leg = gpu_wrote.newest(lo, hi, drawn_id);
+        const uint64_t fst = gpu_wrote_btree.newest(lo, hi, drawn_id);
+        chk_checks.fetch_add(1, std::memory_order_relaxed);
+        if (fst) chk_hits.fetch_add(1, std::memory_order_relaxed);
+        if (fst != leg) {
+            chk_mismatches.fetch_add(1, std::memory_order_relaxed);
+            static int logged;
+            if (logged++ < 20)
+                logf("vk: tex_btree_get_fast gpu_wrote.newest mismatch [%#llx, %#llx) id=%u: fast=%llu legacy=%llu",
+                     (unsigned long long)lo, (unsigned long long)hi, drawn_id,
+                     (unsigned long long)fst, (unsigned long long)leg);
+        }
+        newest = leg;
+    }
     if (newest <= tex.gpu_wrote_seen) return 0;
     static int logged;
     if (logged++ < 40)
@@ -5571,10 +5888,16 @@ void texture_rendered(Texture* tex) {
     if (tex->owned_frame != frame_no) {
         tex->owned_frame = frame_no;
         const uint64_t lo = tex->gpu, hi = tex->gpu + std::max<uint64_t>(tex->guest_size, 1);
-        for (auto it = gpu_owned.lower_bound(lo); it != gpu_owned.end() && it->first < hi;)
-            it = it->second.first <= hi ? gpu_owned.erase(it) : std::next(it);
-        gpu_owned[lo] = {hi, memory_generation()};
-        if (gpu_owned.size() > 65536) gpu_owned.erase(gpu_owned.begin());   // (bounded; the oldest addresses go)
+        const uint32_t mem_gen = memory_generation();
+        const int mode = tex_btree_fast_cur_mode();
+        sync_gpu_owned_mode(mode);
+        if (mode != 1) {
+            for (auto it = gpu_owned.lower_bound(lo); it != gpu_owned.end() && it->first < hi;)
+                it = it->second.first <= hi ? gpu_owned.erase(it) : std::next(it);
+            gpu_owned[lo] = {hi, mem_gen};
+            if (gpu_owned.size() > 65536) gpu_owned.erase(gpu_owned.begin());   // (bounded; the oldest addresses go)
+        }
+        if (mode != 0) gpu_owned_btree.insert(lo, hi, mem_gen);
     }
 }
 uint64_t texture_frame_no() {
@@ -5778,7 +6101,8 @@ void compact_step(uint64_t completed) {
     if (!image_compact_active()) {
         if (frame_no < compact.next_check) return;
         compact.next_check = frame_no + 120;
-        static const uint64_t min_free = (uint64_t)(getenv("RX_VK_COMPACT_MB") ? std::max(1, atoi(getenv("RX_VK_COMPACT_MB"))) : 512) << 20;
+        static const uint64_t min_free =
+            getenv("RX_VK_COMPACT_MB") ? ((uint64_t)std::max(1, atoi(getenv("RX_VK_COMPACT_MB"))) << 20) : vram_compact::default_min_free();
         uint64_t block_bytes = 0, free_bytes = 0, kept = 0;   // (kept: the blocks made at the start, which no run gives back)
         if (!textures_pool_usage(&block_bytes, &free_bytes, &kept) ||
             vram_compact::returnable(block_bytes, free_bytes, kept) < vram_compact::run_from(min_free, compact.pressed))
@@ -5929,46 +6253,104 @@ uint64_t st_dead_swept, st_dead_swept_bytes;   // (let go by dead_targets_sweep 
 /// (longshot) Between the eviction's passes (dead_targets.h): the render targets another target was drawn over from another start
 /// since their last use (target_overlap.h), unused for RX_VK_DEAD_MIN_UNUSED presents and done with by the GPU, let go as that
 /// pass lets them go: nothing written back (their storage is another target's now), their images to the target pool
+// (longshot #3259, RX_VK_TARGET_LAYERS_OVER=1) A multi-layer render target (the game's 3072x3072x3 shadow cascades,
+// 54 MB each) goes once newer targets drew over 7/8 of it. On unless =0.
+// (longshot #3259, RX_VK_STALE_ALIAS=1) A texture the GPU never drew, whose storage a render target from the same start
+// drew over after its last use (e.g. the 64 MB 4096x4096 R32F view of the D32F shadow target), goes as drawn-over. On unless =0.
+bool stale_alias_on() {
+    static const bool on = [] { const char* e = getenv("RX_VK_STALE_ALIAS"); return !(e && atoi(e) == 0); }();
+    return on;
+}
+bool target_layers_over_on() {
+    static const bool on = [] { const char* e = getenv("RX_VK_TARGET_LAYERS_OVER"); return !(e && atoi(e) == 0); }();
+    return on;
+}
 void dead_targets_sweep(uint64_t completed) {
     const uint64_t need = dead_min_unused_presents();
+    const int mode = tex_btree_fast_cur_mode();
     // (the rendered textures only, rendered_targets, not the whole table; the list kept from one present to the next; and
     // nothing sorted at a present where no target is a candidate)
+    struct DeadSpan {
+        uint64_t gpu, end, last_written;
+        const Texture* tex;
+    };
+    static thread_local std::vector<DeadSpan> spans;
     static thread_local std::vector<const Texture*> by_start;
+    static thread_local std::vector<Texture*> gone_vec, gone_legacy;
+    spans.clear();
     by_start.clear();
+    gone_vec.clear();
+    gone_legacy.clear();
     uint64_t longest = 0;
     bool any = false;
     const auto candidate = [&](const Texture* tex) {
         return tex->gpu_written && tex->first_render_frame && tex->guest_size &&
                dead_targets::candidate(frame_no, tex->last_frame, need, tex->last_value, completed,
-                                       tex->levels == 1 && tex->layers == 1 && tex->depth <= 1);
+                                       tex->levels == 1 && (tex->layers == 1 || target_layers_over_on()) && tex->depth <= 1);
     };
     for (const Texture* t : rendered_targets) {
         if (!t->gpu_written || !t->first_render_frame || !t->guest_size) continue;
-        by_start.push_back(t), longest = std::max(longest, t->guest_size);
+        if (mode != 0) spans.push_back(DeadSpan{t->gpu, t->gpu + t->guest_size, t->last_written, t});
+        if (mode != 1) by_start.push_back(t);
+        longest = std::max(longest, t->guest_size);
         any = any || candidate(t);
     }
     if (!any) return;
-    std::sort(by_start.begin(), by_start.end(), [](const Texture* a, const Texture* b) { return a->gpu < b->gpu; });
-    std::unordered_set<Texture*> gone;
-    for (Texture* tex : rendered_targets) {
-        if (!candidate(tex)) continue;
-        const uint64_t lo = tex->gpu, hi = tex->gpu + tex->guest_size;
-        auto it = std::lower_bound(by_start.begin(), by_start.end(), lo > longest ? lo - longest : 0,
-                                   [](const Texture* t, uint64_t g) { return t->gpu < g; });
-        // (longshot #943: their parts added up, as drawn_over_shifted's: several may each cover less than an eighth of it and
-        // together more)
-        target_overlap::ShiftedOver over{lo, hi, tex->last_frame};
-        for (; it != by_start.end() && (*it)->gpu < hi; ++it) {
-            if (*it == tex) continue;
-            over.add((*it)->gpu, (*it)->gpu + (*it)->guest_size, (*it)->last_written);
-            if (over.an_eighth()) {
-                gone.insert(tex);
-                break;
+    if (mode != 0) {
+        std::sort(spans.begin(), spans.end(), [](const DeadSpan& a, const DeadSpan& b) { return a.gpu < b.gpu; });
+        for (Texture* tex : rendered_targets) {
+            if (!candidate(tex)) continue;
+            const uint64_t lo = tex->gpu, hi = tex->gpu + tex->guest_size;
+            auto it = std::lower_bound(spans.begin(), spans.end(), lo > longest ? lo - longest : 0,
+                                       [](const DeadSpan& s, uint64_t g) { return s.gpu < g; });
+            target_overlap::ShiftedOver over{lo, hi, tex->last_frame};
+            for (; it != spans.end() && it->gpu < hi; ++it) {
+                if (it->tex == tex) continue;
+                over.add(it->gpu, it->end, it->last_written);
+                if (over.gone(tex->layers > 1)) {
+                    gone_vec.push_back(tex);
+                    break;
+                }
             }
         }
     }
-    if (gone.empty()) return;
-    for (Texture* tex : gone) {   // (each one's end as the eviction's)
+    if (mode != 1) {
+        std::vector<Texture*>& out_vec = (mode == 0) ? gone_vec : gone_legacy;
+        std::sort(by_start.begin(), by_start.end(), [](const Texture* a, const Texture* b) { return a->gpu < b->gpu; });
+        for (Texture* tex : rendered_targets) {
+            if (!candidate(tex)) continue;
+            const uint64_t lo = tex->gpu, hi = tex->gpu + tex->guest_size;
+            auto it = std::lower_bound(by_start.begin(), by_start.end(), lo > longest ? lo - longest : 0,
+                                       [](const Texture* t, uint64_t g) { return t->gpu < g; });
+            target_overlap::ShiftedOver over{lo, hi, tex->last_frame};
+            for (; it != by_start.end() && (*it)->gpu < hi; ++it) {
+                if (*it == tex) continue;
+                over.add((*it)->gpu, (*it)->gpu + (*it)->guest_size, (*it)->last_written);
+                if (over.gone(tex->layers > 1)) {
+                    out_vec.push_back(tex);
+                    break;
+                }
+            }
+        }
+    }
+    if (mode == 2) {
+        std::sort(gone_vec.begin(), gone_vec.end());
+        std::sort(gone_legacy.begin(), gone_legacy.end());
+        chk_checks.fetch_add(1, std::memory_order_relaxed);
+        if (!gone_vec.empty()) chk_hits.fetch_add(1, std::memory_order_relaxed);
+        if (gone_vec != gone_legacy) {
+            chk_mismatches.fetch_add(1, std::memory_order_relaxed);
+            static int logged;
+            if (logged++ < 20)
+                logf("vk: tex_btree_get_fast dead_targets_sweep mismatch: fast=%zu legacy=%zu",
+                     gone_vec.size(), gone_legacy.size());
+        }
+        gone_vec.swap(gone_legacy);
+    }
+    if (gone_vec.empty()) return;
+    std::sort(gone_vec.begin(), gone_vec.end());
+    gone_vec.erase(std::unique(gone_vec.begin(), gone_vec.end()), gone_vec.end());
+    for (Texture* tex : gone_vec) {   // (each one's end as the eviction's)
         st_dead_swept++, st_dead_swept_bytes += tex->bytes;
         watch_tex(tex, "evicted");
         if (remade_log_on()) {
@@ -5980,6 +6362,19 @@ void dead_targets_sweep(uint64_t completed) {
         destroy_later(*tex, completed);
         forget_gpu(tex);
     }
+    struct GoneSet {
+        std::vector<Texture*>& v;
+        size_t rem;
+        bool empty() const { return rem == 0; }
+        size_t count(const Texture* p) const {
+            return std::binary_search(v.begin(), v.end(), const_cast<Texture*>(p)) ? 1 : 0;
+        }
+        size_t erase(const Texture* p) {
+            if (!count(p)) return 0;
+            --rem;
+            return 1;
+        }
+    } gone{gone_vec, gone_vec.size()};
     rendered_forget(gone);
     for (auto it = textures.begin(); it != textures.end() && !gone.empty();) {
         if (gone.erase(it->second.get())) it = textures.erase(it);
@@ -6030,7 +6425,10 @@ bool finalized_obsolete(const Texture& t) {
 }
 void texture_complete_writes(uint64_t completed) {
     std::lock_guard lk(gpu_wrote_mu);
-    gpu_wrote.complete(completed);
+    const int mode = tex_btree_fast_cur_mode();
+    sync_gpu_wrote_mode_locked(mode);
+    if (mode != 1) gpu_wrote.complete(completed);
+    if (mode != 0) gpu_wrote_btree.complete(completed);
 }
 // (base PS5, NEXT-STEPS item 1b; RX_VK_EVICT_PAUSE_AGE=1: every frame ages, as before) A texture's age for the over-budget
 // eviction counts only the presents that drew the scene: one with fewer than RX_VK_EVICT_PAUSE_DRAWS (250) draws is a pause,
@@ -6071,6 +6469,7 @@ void texture_frame(uint64_t completed) {
     completed_value = completed;
     texture_complete_writes(completed);
     frame_no++;
+    if (frame_no % 300 == 0) kinds_file_frame();   // (longshot #3259: flush persistent ASTC kinds cache async)
     {   // (item 1b: this present a pause frame? play_age above)
         static const bool age_always = env_on("RX_VK_EVICT_PAUSE_AGE");
         static const int64_t quiet_draws = getenv("RX_VK_EVICT_PAUSE_DRAWS") ? std::max(0, atoi(getenv("RX_VK_EVICT_PAUSE_DRAWS"))) : 250;
@@ -6141,6 +6540,9 @@ void texture_frame(uint64_t completed) {
             return (vram_usage(&used, &allowed) && allowed <= (6ull << 30) + (512ull << 20) ? 64ull : 256ull) << 20;
         }();
         uint64_t kept = 0;
+        const int arena_mode = tex_btree_fast_cur_mode();
+        const auto arena_now = (arena_mode != 0 && !arenas.empty()) ? std::chrono::steady_clock::now()
+                                                                    : std::chrono::steady_clock::time_point{};
         for (auto it = arenas.begin(); it != arenas.end();) {
             const bool idle = it->value <= completed && it->value != rec_value;
             // (and one nothing has staged into for 30 s, or 5 s while Linux memory pressure is on: Kokiri Forest's gameplay stages
@@ -6148,7 +6550,8 @@ void texture_frame(uint64_t completed) {
             // that long, 0: kept)
             static const int64_t idle_s = getenv("RX_VK_STAGING_IDLE_S") ? atoll(getenv("RX_VK_STAGING_IDLE_S")) : 30;
             const int64_t wait_s = linux_pressed && idle_s > 5 ? 5 : idle_s;
-            const bool stale = wait_s && std::chrono::steady_clock::now() - it->used_at > std::chrono::seconds(wait_s);
+            const auto now_t = arena_mode != 0 ? arena_now : std::chrono::steady_clock::now();
+            const bool stale = wait_s && now_t - it->used_at > std::chrono::seconds(wait_s);
             // (longshot #568: up to 256 MB of the ones staged into in the last N s stay whatever `keep` is: frames that stage in a
             // row need two arenas taking turns, and with 64 MB kept the idle one went at every second present and was made again,
             // 9 to 41 ms each on a Steam Deck. Off by default on the console (direct memory is short): RX_VK_STAGING_BURST_S=<n>)
@@ -6157,7 +6560,7 @@ void texture_frame(uint64_t completed) {
 #else
             static const int64_t burst_s = getenv("RX_VK_STAGING_BURST_S") ? atoll(getenv("RX_VK_STAGING_BURST_S")) : 2;
 #endif
-            const bool recent = burst_s && !pool_pressure && std::chrono::steady_clock::now() - it->used_at < std::chrono::seconds(burst_s);
+            const bool recent = burst_s && !pool_pressure && now_t - it->used_at < std::chrono::seconds(burst_s);
             const uint64_t allowed = recent ? std::max<uint64_t>(keep, 256ull << 20) : keep;
             if (idle && (it->size > kArena || kept + it->size > allowed || stale || linux_entered_pressure)) {
                 destroy_buffer(it->buffer, it->allocation);
@@ -6767,7 +7170,16 @@ void texture_frame(uint64_t completed) {
     std::vector<std::pair<uint64_t, Texture*>> order;
     order.reserve(textures.size());
     for (auto& kv : textures) order.push_back({kv.second->last_frame, kv.second.get()});
-    std::sort(order.begin(), order.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+    // (longshot #2810) SIEVE eviction order: unvisited (one-hit) textures ahead of revisited ones, breaking ties by oldest
+    // last_frame, so hot world/terrain/character textures survive transient streaming bursts. RX_VK_EVICT_SIEVE=0: pure LRU
+    static const bool use_sieve = [] { const char* e = getenv("RX_VK_EVICT_SIEVE"); return !(e && env_value_off(e)); }();
+    if (use_sieve)
+        std::sort(order.begin(), order.end(), [](const auto& a, const auto& b) {
+            return sieve_evict::evict_before(a.second->sieve_visited.load(std::memory_order_relaxed), a.first,
+                                             b.second->sieve_visited.load(std::memory_order_relaxed), b.first);
+        });
+    else
+        std::sort(order.begin(), order.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
     // (the rendered textures by where their storage starts, for drawn_over_shifted)
     std::vector<const Texture*> by_start;
     if (dead_targets) {
@@ -6791,17 +7203,19 @@ void texture_frame(uint64_t completed) {
     // goes like any other. Kept, they were 3.6 GB of 4.5 GB rendered, VRAM near the driver's limit, and the
     // driver's paging made submissions of seconds (5-9 fps for a minute)
     const auto drawn_over = [&](const Texture* tex) {
-        if (!tex->gpu_written) return false;
+        if (!tex->gpu_written && !stale_alias_on()) return false;
         auto [a, e] = by_gpu.equal_range(tex->gpu);
-        for (auto o = a; o != e; ++o)
-            if (o->second != tex && o->second->last_written > tex->last_frame) return true;
+        for (auto o = a; o != e; ++o)   // (one never drawn: by a target over all of its storage, RX_VK_STALE_ALIAS above)
+            if (o->second != tex && o->second->last_written > tex->last_frame &&
+                (tex->gpu_written || (o->second->gpu_written && o->second->guest_size >= tex->guest_size)))
+                return true;
         return false;
     };
     // (longshot-amd) a render target of one level and layer whose storage another render target drew over from another start
     // after its last use (target_overlap.h): the transient targets above. Its texels are gone from that memory on the console too
     const auto drawn_over_shifted = [&](const Texture* tex) {
         if (!dead_targets || !tex->gpu_written || !tex->first_render_frame || !tex->guest_size || tex->levels != 1 ||
-            tex->layers != 1 || tex->depth > 1)
+            (tex->layers != 1 && !target_layers_over_on()) || tex->depth > 1)
             return false;
         const uint64_t lo = tex->gpu, hi = tex->gpu + tex->guest_size;
         auto it = std::lower_bound(by_start.begin(), by_start.end(), lo > longest ? lo - longest : 0,
@@ -6811,7 +7225,7 @@ void texture_frame(uint64_t completed) {
         for (; it != by_start.end() && (*it)->gpu < hi; ++it) {
             if (*it == tex) continue;
             over.add((*it)->gpu, (*it)->gpu + (*it)->guest_size, (*it)->last_written);
-            if (over.an_eighth()) return true;
+            if (over.gone(tex->layers > 1)) return true;
         }
         return false;
     };
@@ -6842,8 +7256,31 @@ void texture_frame(uint64_t completed) {
         if (!keep_finalized_max || ps5_emergency || !tex->gpu_written || !tex->released || !tex->first_written ||
             tex->first_written != tex->last_written || tex->bytes > (4ull << 20) || finalized_obsolete(*tex))
             return false;
-        const auto g = gpu_owned.find(tex->gpu);   // (its storage's range still the one the GPU drew it in)
-        if (g == gpu_owned.end() || g->second.first != tex->gpu + std::max<uint64_t>(tex->guest_size, 1)) return false;
+        const uint64_t end = tex->gpu + std::max<uint64_t>(tex->guest_size, 1);
+        const int mode = tex_btree_fast_cur_mode();
+        sync_gpu_owned_mode(mode);
+        bool owned_exact = false;
+        if (mode == 0) {
+            const auto g = gpu_owned.find(tex->gpu);   // (its storage's range still the one the GPU drew it in)
+            owned_exact = (g != gpu_owned.end() && g->second.first == end);
+        } else if (mode == 1) {
+            owned_exact = gpu_owned_btree.has_exact(tex->gpu, end);
+        } else {
+            const auto g = gpu_owned.find(tex->gpu);
+            const bool leg = (g != gpu_owned.end() && g->second.first == end);
+            const bool fst = gpu_owned_btree.has_exact(tex->gpu, end);
+            chk_checks.fetch_add(1, std::memory_order_relaxed);
+            if (fst) chk_hits.fetch_add(1, std::memory_order_relaxed);
+            if (fst != leg) {
+                chk_mismatches.fetch_add(1, std::memory_order_relaxed);
+                static int logged;
+                if (logged++ < 20)
+                    logf("vk: tex_btree_get_fast keep_finalized mismatch gpu=%#llx end=%#llx: fast=%d legacy=%d",
+                         (unsigned long long)tex->gpu, (unsigned long long)end, (int)fst, (int)leg);
+            }
+            owned_exact = leg;
+        }
+        if (!owned_exact) return false;
         return !drawn_over(tex) && !drawn_over_shifted(tex);
     };
     uint64_t finalized_kept = 0;
@@ -6960,7 +7397,7 @@ void texture_frame(uint64_t completed) {
     uint64_t hold_dead = 0, hold_live = 0;   // (what the dead targets hold; the live textures chosen so far)
     if (by_hold)
         for (auto& [last, tex] : order) {
-            if (frame_no - last < need_dead) break;
+            if (frame_no - last < need_dead) { if (use_sieve) continue; break; }
             if (tex->last_value > completed) continue;
             const bool shifted = drawn_over_shifted(tex);
             if ((ps5_emergency ? frame_no - last : play_age(last)) < need_unused && !shifted) continue;   // (item 1b)
@@ -6969,9 +7406,9 @@ void texture_frame(uint64_t completed) {
     for (auto& [last, tex] : order) {
         // (total_bytes can have drifted below the textures' sum (destroy_later clamps it): the chosen ones' bytes past it mean the
         // budget is met, not a wrapped difference that never is)
-        if ((!sweep && !by_hold && (pending_bytes >= total_bytes || total_bytes - pending_bytes <= budget / 8 * 7)) ||
-            frame_no - last < need_dead)
+        if (!sweep && !by_hold && (pending_bytes >= total_bytes || total_bytes - pending_bytes <= budget / 8 * 7))
             break;
+        if (frame_no - last < need_dead) { if (use_sieve) continue; break; }
         const bool shifted = drawn_over_shifted(tex);
         // (younger: only a dead transient target goes. Item 1b: the age counts the presents that drew the scene, outside the emergency)
         const uint64_t age = ps5_emergency ? frame_no - last : play_age(last);
@@ -7069,7 +7506,7 @@ void texture_frame(uint64_t completed) {
         for (const Evict& e : evict) chosen.insert(e.tex);
         uint64_t n = 0, b = 0;
         for (auto& [last, tex] : order) {
-            if (frame_no - last < zp_full_age || last >= zp_start) break;   // (ZP3: used since the load ended: kept)
+            if (frame_no - last < zp_full_age || last >= zp_start) { if (use_sieve) continue; break; }   // (ZP3: used since the load ended: kept)
             if (tex->gpu_written || tex->released || tex->last_value > completed || chosen.count(tex)) continue;
             evict.push_back({tex, false, false, false});
             n++, b += tex->bytes + tex->pad;
@@ -7083,7 +7520,8 @@ void texture_frame(uint64_t completed) {
         for (const Evict& e : evict) chosen.insert(e.tex);
         size_t n = 0;
         for (auto& [last, tex] : order) {
-            if (n >= zp_n || last >= zp_start) break;
+            if (n >= zp_n) break;
+            if (last >= zp_start) { if (use_sieve) continue; break; }
             if (tex->gpu_written || tex->released || tex->last_value > completed || chosen.count(tex)) continue;
             evict.push_back({tex, false, false, false});
             zp_n_done++, zp_b_done += tex->bytes + tex->pad;
@@ -7096,7 +7534,8 @@ void texture_frame(uint64_t completed) {
         size_t n = 0;
         uint64_t b = 0;
         for (auto& [last, tex] : order) {
-            if (n >= be_n || b >= (48ull << 20) || frame_no - last < be_age) break;
+            if (n >= be_n || b >= (48ull << 20)) break;
+            if (frame_no - last < be_age) { if (use_sieve) continue; break; }
             if (tex->gpu_written || tex->released || tex->last_value > completed || chosen.count(tex)) continue;
             evict.push_back({tex, false, false, false});
             n++, b += tex->bytes + tex->pad;
@@ -7106,7 +7545,7 @@ void texture_frame(uint64_t completed) {
         if (!n && (++be_empty <= 8 || be_empty % 200 == 0)) {   // (BE1b: why nothing went)
             uint64_t old_n = 0, gw = 0, rel = 0, busy = 0, taken = 0, free_n = 0, old_b = 0;
             for (auto& [last, tex] : order) {
-                if (frame_no - last < be_age) break;
+                if (frame_no - last < be_age) { if (use_sieve) continue; break; }
                 old_n++, old_b += tex->bytes + tex->pad;
                 if (tex->gpu_written) gw++;
                 else if (tex->released) rel++;
@@ -7146,7 +7585,8 @@ void texture_frame(uint64_t completed) {
             for (const Evict& e : evict) chosen.insert(e.tex);
             size_t n = 0;
             for (auto& [last, tex] : order) {
-                if (n >= zp4_n || last >= cutoff) break;
+                if (n >= zp4_n) break;
+                if (last >= cutoff) { if (use_sieve) continue; break; }
                 if (tex->gpu_written || tex->released || tex->last_value > completed || chosen.count(tex)) continue;
                 evict.push_back({tex, false, false, false});
                 zp4_n_done++, zp4_b_done += tex->bytes + tex->pad;
@@ -7209,7 +7649,8 @@ void texture_frame(uint64_t completed) {
                                          ? (uint64_t)std::max(1, atoi(getenv("RX_VK_TEX_FIRST_SMALL_BACK_MB"))) << 20
                                          : tp_budget();
         std::vector<Texture*> seen;
-        for (auto it = order.rbegin(); it != order.rend() && frame_no - it->first <= 2; ++it) {
+        for (auto it = order.rbegin(); it != order.rend(); ++it) {
+            if (frame_no - it->first > 2) { if (use_sieve) continue; break; }
             Texture* tex = it->second;
             if (!tex->first_small || tex->gpu_written || tex->released) continue;
             if (!tp_settled && frame_no < tex->small_frame + tp_patience) continue;   // (FT1: not calm, and not small long enough)
@@ -7257,8 +7698,10 @@ void texture_frame(uint64_t completed) {
             if (tp_remaking.size() > 4096) tp_remaking.clear();
         };
         std::vector<Texture*> on_screen;
-        for (auto it = order.rbegin(); it != order.rend() && frame_no - it->first <= 2; ++it)
+        for (auto it = order.rbegin(); it != order.rend(); ++it) {
+            if (frame_no - it->first > 2) { if (use_sieve) continue; break; }
             if (can_restore(it->second)) on_screen.push_back(it->second);
+        }
         std::sort(on_screen.begin(), on_screen.end(), [&](const Texture* x, const Texture* y) { return own_of(x) > own_of(y); });
         const uint64_t back_cap = restore_now >= band_top ? (12ull << 20) : (8ull << 20);
         const uint64_t avail_cap = back_cap > tp_restored_bytes ? back_cap - tp_restored_bytes : 0;
@@ -7287,6 +7730,23 @@ void texture_frame(uint64_t completed) {
         }
     }
 #endif
+    // (longshot #2810) SIEVE second-chance decay: cold revisited textures that survived an eviction pass have visited cleared
+    // so they become eligible on a subsequent pass if they stay unused.
+    if (use_sieve && (!sweep || be_now) && !evict.empty()) {
+        std::unordered_set<Texture*> chosen;
+        chosen.reserve(evict.size());
+        for (const Evict& e : evict) chosen.insert(e.tex);
+        const uint64_t decay_age = (sweep && be_now) ?
+#ifdef __PROSPERO__
+            be_age
+#else
+            need_unused
+#endif
+            : need_unused;
+        for (auto& [last, tex] : order)
+            if (frame_no - last >= decay_age)
+                sieve_evict::decay_survivor(tex->sieve_visited, chosen.count(tex) != 0);
+    }
     {   // (longshot) nor one whose storage another image was drawn into after its own last drawing (evict_reason.h's
         // write_back_stale): its write-back puts old texels over memory that is the other image's now, and marks those pages
         // written. OoT draws its HUD's labels inside the storage of a 1920 x 1080 target it has stopped using; that target's
@@ -7530,6 +7990,16 @@ void texture_read_texels(const nvn_tex* t, unsigned level, unsigned layer0, cons
         auto [a, b] = by_gpu.equal_range(t->gpu);
         for (auto it = a; it != b; ++it) it->second->gpu_written = false, it->second->checked_epoch = 0;
     }
+}
+
+void texture_btree_fast_close() {
+    const uint64_t checks = chk_checks.load(std::memory_order_relaxed);
+    if (tex_btree_fast_cur_mode() != 2 && checks == 0) return;
+    logf("vk: tex_btree_get_fast check: checks=%llu hits=%llu tex_get_hits=%llu mismatches=%llu",
+         (unsigned long long)checks,
+         (unsigned long long)chk_hits.load(std::memory_order_relaxed),
+         (unsigned long long)chk_tex_get_hits.load(std::memory_order_relaxed),
+         (unsigned long long)chk_mismatches.load(std::memory_order_relaxed));
 }
 
 } // namespace mkwvk

@@ -10,6 +10,7 @@
 // with the NS2 GOB swizzle); other formats are unswizzled on the CPU straight into the staging memory.
 #pragma once
 
+#include <atomic>
 #include <string>
 #include <cstdint>
 #include <unordered_map>
@@ -91,6 +92,7 @@ struct Texture {
     uint64_t upload_value = 0;   // (the submission its last upload was recorded in, and the parallel replay's segment
     uint64_t upload_seg = 0;     // that recorded it: one before it in the stream uploads it again)
     uint64_t last_frame = 0;  // the present it was last used in (the cache's age)
+    std::atomic<uint8_t> sieve_visited{0};   // (longshot #2810) SIEVE second-chance bit: 1 once revisited on a later frame
     uint64_t first_render_frame = 0;   // the present it was first rendered into in (0: never)
     uint64_t last_value = 0;  // the timeline value of the last submission that used it
     uint64_t bytes = 0;       // device memory it holds (the texels', or a sparse image's chunks)
@@ -216,6 +218,8 @@ Texture* texture_for_present(const nvn_tex* t);
 void texture_complete_writes(uint64_t completed);
 /// Ages the cache by one present; images nothing used for a while go, after the work that last read them
 void texture_frame(uint64_t completed_value);
+/// (longshot #3001, RX_VK_TEX_BTREE_GET_FAST=check) Logs the dual-shadow parity summary when the window closes.
+void texture_btree_fast_close();
 void texture_released(const nvn_tex* t);
 /// (diagnostics: what guest memory holds of a texture's storage now, level by level, logged)
 void texture_log_guest(const Texture* t);

@@ -2406,7 +2406,11 @@ static void *cold_store(void *unused) {
        of evicted textures taking 62.1 ms + 22.8 ms prog) and 90.7 ms at present 29379 (other 69.1 ms). Now with RX_VK_IMPORT_CHUNK_MB=2,
        PR1/PR2 and ZP4/ZONE_FULL_LOAD keeping free memory healthy, aim for 1,536 MiB (2x TEX_RESERVE_MB, 4x MEM_LOW_MB),
        watch only below want + 512 MiB (2,048 MiB), and default age to 180 s (60 s in emergency). Env overrides still win. */
-    const uint64_t want = env_mb("HOS_PS5_SWAP_WANT_MB", 1536), rate = env_mb("HOS_PS5_SWAP_RATE_MB", 128) / UNIT;
+    /* (252.log: with RX_VK_TEX_MAX_DIM=1536 + RX_VK_VRAM_MB=1536, steady free RAM sits at 1,100-1,585 MiB; aiming at 1,536
+       paged out 745 MiB of active/nearby texture pools to SSD, causing 18.8-32.4 ms synchronous fault stalls on camera turns.
+       1,024 MiB keeps cold store idle during healthy play while still watching below 1,536 MiB and reclaiming well above
+       HOS_PS5_TEX_RESERVE_MB=768 and HOS_PS5_MEM_LOW_MB=384.) */
+    const uint64_t want = env_mb("HOS_PS5_SWAP_WANT_MB", 1024), rate = env_mb("HOS_PS5_SWAP_RATE_MB", 128) / UNIT;
     const uint64_t tex_reserve = env_mb("HOS_PS5_TEX_RESERVE_MB", 768);
     const char *ae = getenv("HOS_PS5_SWAP_AGE");
     /* (180 s, not 90/60: in klog_15 only 11 of 680 MiB (1.6%) came back at 180 s vs 26.4% at 60 s in 91.log) */
@@ -2503,7 +2507,7 @@ void hos_ps5_cold_store_start(void) {
     hos_ps5_klog_now("[ps5] cold store: game memory untouched for %s s goes to /app0/cache/longshot_swap.bin while free memory is under "
                      "%llu MiB (at most %llu MiB; HOS_PS5_SWAP=0: off)",
                      getenv("HOS_PS5_SWAP_AGE") ? getenv("HOS_PS5_SWAP_AGE") : "180",
-                     (unsigned long long)(env_mb("HOS_PS5_SWAP_WANT_MB", 1536) >> 20), (unsigned long long)(max >> 20));
+                     (unsigned long long)(env_mb("HOS_PS5_SWAP_WANT_MB", 1024) >> 20), (unsigned long long)(max >> 20));
 }
 
 /* (2026-11-30, WS1, after Galaxydog PS5's patch 0001-radv-ps5-espera-fina, the same PS5_Vulkan revision 7f492b4c) RADV's

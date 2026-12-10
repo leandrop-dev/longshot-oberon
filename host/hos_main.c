@@ -508,7 +508,7 @@ static void ps5_env_defaults(void) {
         {"HOS_LIGHT_LAG", "0"}, {"HOS_NATIVE_ZSTD", "2"}, {"HOS_SPIN_OTHER_US", "5"}, {"HOS_VCORES", "0"}, {"HOS_OBJ_CACHE", "16384"},
         {"RX_VK_EVICT_KEEP", "0"}, {"RX_VK_EVICT_PAUSE_AGE", "1"}, {"RX_VK_LIGHT_CAP", "0"}, {"RX_VK_OCC_QUERIES", "0"},
         {"RX_VK_PRESS_TIERS", "0"}, {"RX_VK_RECORDER", "thread"}, {"RX_VK_TEX_MAX_DIM", "1024"}, {"RX_VK_TEX_SKIP_MB", "32"},
-        {"RX_VK_UPLOAD_BUDGET_MS", "20"}, {"RX_VK_VRAM_MB", "1280"},
+        {"RX_VK_UPLOAD_BUDGET_MS", "20"}, {"RX_VK_VRAM_MB", "1536"},
         /* 2026-11-26: memory (logs 51-63); 2026-12-02 SWAP_TUNE: HOS_PS5_SWAP_AGE 60 -> 180 (91.log swapped out active-area textures at 60 s -> 121.4 ms hitch) */
         {"HOS_PS5_TEX_RESERVE_MB", "768"}, {"HOS_PS5_MEM_LOW_MB", "384"}, {"HOS_PS5_SWAP_AGE", "180"}, {"RX_VK_IMPORT_CHUNK_MB", "2"},
         /* 2026-11-26: turn hitches (TP1-TP6, logs 54-63) */
@@ -2503,7 +2503,7 @@ int main(int argc, char **argv) {
 			{"HOS_RES_LOG", "1"},
 			{"RX_VK_TEX_MAX_DIM", "256"},
 			{"RX_VK_TEX_SKIP_MB", "16"},
-			{"RX_VK_ASTC_BC_MB", "0"}, {"RX_VK_PACE", "1"},
+			{"RX_VK_ASTC_BC_MB", "1"}, {"RX_VK_PACE", "1"},
 			{"RX_VK_FSR_FG", "0"},
 			{"RX_VK_ASTC_BC_ALL", "1"},
             /* (every shader translated before the first play, where hookshot_shaders.bin is beside the game, without the
@@ -2512,9 +2512,9 @@ int main(int argc, char **argv) {
             /* (the recordings' 48 descriptor pools at an eighth: 4 MiB of the driver's memory each as they come, 195 MiB in
                all, for the few programs past the push limit; one that runs out is followed by another) */
 			{"RX_VK_DESC_POOL_DIV", "16"},
-            /* (Longshot's texture compaction, RX_VK_COMPACT: a run starts at 128 MB free inside the textures' pool, not 512. On the
-               base console ~450 MB sat stranded inside the image blocks while the game's pages found none (base-ps5.md)) */
-			{"RX_VK_COMPACT_MB", "128"},
+            /* (Longshot's texture compaction, RX_VK_COMPACT: 384 MB on base PS5 avoids 35-90 pass compaction churn while
+               1.2-2.1 GB direct RAM is free (250/251.log); still drops to 192 MB when pressed and wakes via PS5_COMPACT_PRESS) */
+			{"RX_VK_COMPACT_MB", "384"},
         };
         for (size_t i = 0; i < sizeof defaults / sizeof *defaults; i++) setenv(defaults[i][0], defaults[i][1], 0);
     }

@@ -625,10 +625,10 @@ static void mutex_give(Obj *m) {   /* (the owner's count already 0) */
         else WakeConditionVariable(&m->cv);
     }
 }
-static void mutex_lock(Obj *m, uint64_t guest, Ctx *c);
+static void mutex_lock(Obj *m, uint64_t guest, uint64_t lr);
 /* the lock at the end of a condition variable wait: owed = the signal that woke it reserved the mutex for it */
 static void mutex_lock_owed(Obj *m, uint64_t guest, int owed) {
-    if (!owed) { mutex_lock(m, guest, NULL); return; }
+    if (!owed) { mutex_lock(m, guest, 0); return; }
     HosThread *self = hos_self();
     if (mutex_take_owed(m, self)) { m->count = 1; return; }
     HOS_CHAIN(HOS_CHAIN_WAIT, m->key);
@@ -676,7 +676,7 @@ static void cv_reserve(Obj *cv) {
     cv->cv_owed_mutex[cv->cv_owed++] = cv->cv_mutex;
     __atomic_add_fetch(&cv->cv_mutex->reserved, 1, __ATOMIC_SEQ_CST);
 }
-static void mutex_lock(Obj *m, uint64_t guest, Ctx *c) {
+static void mutex_lock(Obj *m, uint64_t guest, uint64_t lr) {
     HosThread *self = hos_self();
     if (__atomic_load_n(&m->owner, __ATOMIC_RELAXED) == self) { m->count++; return; }
     if (mutex_take(m, self)) { m->count = 1; return; }
@@ -688,7 +688,7 @@ static void mutex_lock(Obj *m, uint64_t guest, Ctx *c) {
     HosThread *holder = __atomic_load_n(&m->owner, __ATOMIC_RELAXED);
     const int64_t t0 = trace_ms && holder ? hos_now_ns() : 0;
     const int chain = hos_chain_on;
-    if (chain) hos_chain_note(HOS_CHAIN_WAIT, m->key, c ? c->x[30] : 0);
+    if (chain) hos_chain_note(HOS_CHAIN_WAIT, m->key, lr);
     AcquireSRWLockExclusive(&m->lk);
     __atomic_add_fetch(&m->mwait, 1, __ATOMIC_SEQ_CST);
     {   /* (EvilOOT, 11-07: a wait of over 10 s says who holds the mutex, once per wait: the freeze after Load) */
@@ -705,14 +705,14 @@ static void mutex_lock(Obj *m, uint64_t guest, Ctx *c) {
     }
     __atomic_sub_fetch(&m->mwait, 1, __ATOMIC_SEQ_CST);
     ReleaseSRWLockExclusive(&m->lk);
-    if (chain) hos_chain_note(HOS_CHAIN_WOKE, m->key, c ? c->x[30] : 0);
+    if (chain) hos_chain_note(HOS_CHAIN_WOKE, m->key, lr);
     m->count = 1;
     if (t0) {
         const int64_t waited = hos_now_ns() - t0;
         static volatile LONG logged;
         if (waited > (int64_t)trace_ms * 1000000 && InterlockedIncrement(&logged) <= 60)
             hos_log("mutex %#llx: waited %.1f ms (lr %#llx); held by %s", (unsigned long long)guest, waited / 1e6,
-                    (unsigned long long)(c ? c->x[30] : 0), hos_thread_name(holder));
+                    (unsigned long long)lr, hos_thread_name(holder));
     }
 }
 
@@ -766,13 +766,54 @@ HLE(_ZN2nn2os13FinalizeMutexEPNS0_9MutexTypeE) {
 HLE(_ZN2nn2os9LockMutexEPNS0_9MutexTypeE) {
     Obj *m = obj(ARG(0), K_MUTEX);
     if (watched(ARG(0))) watch_log("lock", ARG(0), 0, c, m);
-    mutex_lock(m, ARG(0), c);
+    mutex_lock(m, ARG(0), c ? c->x[30] : 0);
     if (watched(ARG(0))) watch_log("locked", ARG(0), 0, c, m);
 }
 HLE(_ZN2nn2os11UnlockMutexEPNS0_9MutexTypeE) {
     Obj *m = obj(ARG(0), K_MUTEX);
     if (watched(ARG(0))) watch_log("unlock", ARG(0), 0, c, m);
     mutex_unlock(m);
+}
+/* (longshot #3474) Direct guest-mutex lock/unlock for lifted C hooks (e.g. sound-stop queue add f_833316a0). */
+void hos_guest_mutex_lock(uint64_t guest, uint64_t lr) {
+    Obj *m = obj(guest, K_MUTEX);
+    mutex_lock(m, guest, lr);
+}
+void hos_guest_mutex_unlock(uint64_t guest, uint64_t lr) {
+    (void)lr;
+    Obj *m = obj(guest, K_MUTEX);
+    mutex_unlock(m);
+}
+static int sound_queue_lock_on(void) {
+    static int v = -1;
+    int on = __atomic_load_n(&v, __ATOMIC_RELAXED);
+    if (on < 0) {
+        const char *e = getenv("HOS_SOUND_QUEUE_LOCK");
+        on = !(e && env_value_off(e));
+        __atomic_store_n(&v, on, __ATOMIC_RELAXED);
+    }
+    return on;
+}
+/* (longshot #3474) Adult Lost Woods sound-stop queue crash: f_833316a0 mutates the module's free list (+0x138),
+   queue array (+0x130), and count (+0x128) without holding the module's nn::os::MutexType at module + 0x30,
+   racing with f_83330fc0 (queue update). Lock module + 0x30 for the duration of f_833316a0 (recursive-safe).
+   Returns 1 when locked (caller must call hos_guest_mutex_unlock(module + 0x30, lr)), 0 when bypassed.
+   HOS_SOUND_QUEUE_LOCK=0: off, as before. */
+int hos_sound_stop_queue_lock(uint64_t module, uint64_t lr) {
+    if (!module || !sound_queue_lock_on()) return 0;
+    const uint64_t mutex = module + 0x30ull;
+    Obj *m = obj(mutex, K_MUTEX);
+    HosThread *self = hos_self();
+    HosThread *owner = __atomic_load_n(&m->owner, __ATOMIC_RELAXED);
+    if (owner && owner != self) {
+        static volatile LONG contended;
+        const LONG n = InterlockedIncrement(&contended);
+        if (n == 1 || n == 10 || n == 100 || n == 1000 || n % 10000 == 0)
+            hos_log("sound-stop queue lock contended %ld times (module %#llx, lr %#llx, held by %s; #3474)",
+                    (long)n, (unsigned long long)module, (unsigned long long)lr, hos_thread_name(owner));
+    }
+    mutex_lock(m, mutex, lr);
+    return 1;
 }
 HLE(_ZN2nn2os12TryLockMutexEPNS0_9MutexTypeE) {
     Obj *m = obj(ARG(0), K_MUTEX);

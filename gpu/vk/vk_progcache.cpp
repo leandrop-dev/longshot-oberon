@@ -324,7 +324,41 @@ void disk_init() {
                     scanned++;
                 }
                 if (scanned) idx_whole = false;
-                for (const auto& [key, d] : order) disk_records[key].push_back(d);
+                // (2026-12-10, LL1: Lon Lon Ranch's white grass) emit_spirv.h's records area grew 64 -> 96 MB, which only the
+                // mesh fallback's programs are translated with, so only those go: the translator's stamp is pinned
+                // (ps5/shader_stamp_pin.txt) and the other ~96 % of the cache stays. The fallback records written before the
+                // offset in longshot_fallback_records.txt (version, the cache's stamp, offset) are not taken, and are
+                // translated again when the game makes them; the new ones are written past it. Records stay in the file
+                // (the index's offsets are the records' running sum), only not looked up
+                constexpr unsigned kFallbackRecordsVersion = 2;   // (MESH_FALLBACK_RECORD_WORDS 24u << 20)
+                uint64_t fb_from = 0;
+                {
+                    const std::string mark = cache_path(disk_zstd ? "longshot_fallback_records.zst.txt" : "longshot_fallback_records.txt");   // (one a cache file)
+                    unsigned mv = 0;
+                    unsigned long long ms = 0, mo = 0;
+                    bool have = false;
+                    if (FILE* m = fopen(mark.c_str(), "rb")) have = fscanf(m, "%u %llx %llu", &mv, &ms, &mo) == 3, fclose(m);
+                    const bool same = have && mv == kFallbackRecordsVersion;
+                    fb_from = same ? (ms == stamp ? (uint64_t)mo : 0) : (uint64_t)good;
+                    if (!same || ms != stamp)
+                        if (FILE* m = fopen(mark.c_str(), "wb"))
+                            fprintf(m, "%u %llx %llu\n", kFallbackRecordsVersion, (unsigned long long)stamp, (unsigned long long)fb_from),
+                                fclose(m);
+                }
+                size_t fb_dropped = 0;
+                for (const auto& [key, d] : order) {
+                    // (LL1 A/B: RX_VK_FALLBACK_OLD=1 takes the fallback records from before the 96 MB area and leaves out the
+                    // ones translated since, so this build draws the mesh fallback exactly as before: Lon Lon's grass white again)
+                    static const bool fb_old = env_on("RX_VK_FALLBACK_OLD");
+                    if ((d.kind & 4) && (fb_old ? (uint64_t)d.at >= fb_from : (uint64_t)d.at < fb_from)) {
+                        fb_dropped++;
+                        continue;
+                    }
+                    disk_records[key].push_back(d);
+                }
+                if (fb_dropped)
+                    logf("vk: program cache: %zu mesh fallback records from before the 96 MB records area not taken: translated again "
+                         "as the game makes them (LL1, longshot_fallback_records.txt)", fb_dropped);
                 if (idx_n && !idx_whole)
                     logf("vk: program cache index: %zu records from it, %zu more read from the cache", idx_n, scanned);
             }
@@ -337,6 +371,9 @@ void disk_init() {
             disk_out = fopen(path.c_str(), "ab");
         } else {
             disk_out = fopen(path.c_str(), "wb");
+            if (disk_out)   // (LL1: a new cache holds no fallback record from before the 96 MB records area)
+                if (FILE* m = fopen(cache_path(disk_zstd ? "longshot_fallback_records.zst.txt" : "longshot_fallback_records.txt").c_str(), "wb"))
+                    fprintf(m, "%u %llx %llu\n", 2u, (unsigned long long)stamp, 0ull), fclose(m);
             if (disk_out) {
                 const uint32_t h[2] = {magic, 0};
                 fwrite(h, 4, 2, disk_out);
@@ -844,6 +881,21 @@ void info_shrink(Shader::Info& i) {
     info_after += info_lists_bytes(i);
 }
 
+/// (longshot) n bytes at a place of the cache file. On the console with pread, past the C library's small buffer (PW1: 4 KB)
+bool cache_read_at(FILE* in, int64_t at, void* dst, size_t n) {
+#ifdef __PROSPERO__
+    const int fd = fileno(in);
+    for (size_t got = 0; got < n;) {
+        const ssize_t r = ::pread(fd, (uint8_t*)dst + got, n - got, (off_t)(at + (int64_t)got));
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) return false;
+        got += (size_t)r;
+    }
+    return true;
+#else
+    return _fseeki64(in, at, SEEK_SET) == 0 && fread(dst, 1, n, in) == n;
+#endif
+}
 void program_cache_read(FILE* in, std::mutex* mu, uint64_t key, const std::vector<DiskRecord>& recs,
                         std::vector<std::unique_ptr<Program>>& variants) {
     program_cache_flush();   // (PS5: a record still held is not in the file to read: kDiskHold)
@@ -875,8 +927,7 @@ void program_cache_read(FILE* in, std::mutex* mu, uint64_t key, const std::vecto
         {
             std::unique_lock<std::mutex> lk;
             if (mu) lk = std::unique_lock<std::mutex>(*mu);
-            _fseeki64(in, d.at - (int64_t)head_size, SEEK_SET);
-            if (fread(data.data(), 1, data.size(), in) != data.size()) continue;
+            if (!cache_read_at(in, d.at - (int64_t)head_size, data.data(), data.size())) continue;
         }
         uint64_t head[2];
         std::memcpy(head, data.data(), 16);
@@ -985,8 +1036,7 @@ std::unique_ptr<Program> program_cache_read_light(FILE* in, std::mutex* mu, uint
     {
         std::unique_lock<std::mutex> lk;
         if (mu) lk = std::unique_lock<std::mutex>(*mu);
-        _fseeki64(in, d.at - 16, SEEK_SET);
-        if (fread(front.data(), 1, front.size(), in) != front.size()) return nullptr;
+        if (!cache_read_at(in, d.at - 16, front.data(), front.size())) return nullptr;
     }
     uint64_t head[2];
     std::memcpy(head, front.data(), 16);
@@ -1011,8 +1061,7 @@ std::unique_ptr<Program> program_cache_read_light(FILE* in, std::mutex* mu, uint
     if (!tail.empty()) {
         std::unique_lock<std::mutex> lk;
         if (mu) lk = std::unique_lock<std::mutex>(*mu);
-        _fseeki64(in, d.at + (int64_t)tail_at, SEEK_SET);
-        if (fread(tail.data(), 1, tail.size(), in) != tail.size()) return nullptr;
+        if (!cache_read_at(in, d.at + (int64_t)tail_at, tail.data(), tail.size())) return nullptr;
     }
     Reader t{tail.data(), tail.data() + tail.size()};
     t.list(st.c1);
@@ -1037,8 +1086,7 @@ bool complete_from(Program& p, FILE* in, std::mutex* mu, bool* busy = nullptr) {
     if (ok) {
         std::unique_lock<std::mutex> dk;
         if (mu) dk = std::unique_lock<std::mutex>(*mu);
-        _fseeki64(in, code_at, SEEK_SET);
-        ok = fread(spirv.data(), 4, spirv.size(), in) == spirv.size();
+        ok = cache_read_at(in, code_at, spirv.data(), spirv.size() * 4);
     }
     Stage& st = p.stages[0];
     if (ok) st.module = make_module(spirv, p.key, busy);
@@ -1204,6 +1252,7 @@ std::string program_cache_path() {
     return disk_on ? disk_path : std::string();
 }
 
+void (*load_some_progress)(size_t done, size_t total) = nullptr;   // (the start-up bar: vk_draw.cpp precompile_at_create)
 /// (the precompile, before the game: vk_draw.cpp) the kept compute programs and those named, ready, each given to fn. The rest of the
 /// game's programs stay on disk until a draw asks for one
 size_t program_cache_load_some(const std::unordered_set<uint64_t>& wanted, const std::function<void(Program&)>& fn, bool computes,
@@ -1239,6 +1288,7 @@ size_t program_cache_load_some(const std::unordered_set<uint64_t>& wanted, const
             if (i >= work.size()) break;
             if (in) program_cache_read(in, nullptr, work[i].first, work[i].second, made[i]);
             else program_cache_read(disk_in, &disk_mu, work[i].first, work[i].second, made[i]);
+            if (load_some_progress) load_some_progress(i + 1, work.size());
         }
         if (in) fclose(in);
     };

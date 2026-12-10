@@ -200,11 +200,14 @@ VmaPool images_pool() {
     ai.requiredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
     uint32_t type = 0;
     if (vmaFindMemoryTypeIndexForImageInfo(vma, &rep, &ai, &type) != VK_SUCCESS) return VK_NULL_HANDLE;
-    const uint64_t blk = image_block_bytes();
+    // (longshot #3259) When textures have their own compacted pool (RX_VK_COMPACT, default on), images_pool() only holds
+    // scratch and misc non-texture images: 8 MB blocks instead of 32/128 MB avoid wasting tens of MB in mostly-empty blocks.
+    const bool compacted = vram_compact::enabled(getenv("RX_VK_COMPACT"));
+    const uint64_t blk = compacted ? (8ull << 20) : image_block_bytes();
     VmaPoolCreateInfo pi{};
     pi.memoryTypeIndex = type;
     pi.blockSize = blk;
-    const size_t n = make_pool(pi, blocks_at_start(!vram_compact::enabled(getenv("RX_VK_COMPACT"))), image_pool);
+    const size_t n = make_pool(pi, blocks_at_start(!compacted), image_pool);
     logf("vk: images from a pool of %llu MB blocks (memory type %u), %zu made at the start%s", (unsigned long long)(blk >> 20), type,
          n, image_pool ? "" : ": not made");
     return image_pool;
@@ -535,7 +538,11 @@ void vma_log_heaps() {
 /// page found no memory.
 extern "C" uint64_t hos_ps5_direct_free(void);   // (host/ps5/win32_ps5.c: the largest free piece)
 static uint64_t ps5_render_budget(uint64_t own) {
-    static const uint64_t cap = (getenv("HOS_PS5_RENDER_MB") ? (uint64_t)atoi(getenv("HOS_PS5_RENDER_MB")) : 2560) << 20;
+    // (252.log: with RX_VK_TEX_MAX_DIM=1536 (+237 MB) and RX_VK_VRAM_MB=1536, 2560 MB clamped texture budget down to
+    // 1056-1326 MB (16,360 evictions + 11 compactions) and tripped pool_pressure=2 ("VRAM critical: given back", destroying
+    // 5,926 pooled render targets) while PS5 still had 1,167-1,585 MiB free direct RAM. 3072 MB lets RX_VK_VRAM_MB=1536
+    // work while PS5's real direct-memory guards (HOS_PS5_TEX_RESERVE_MB=768 / HOS_PS5_MEM_LOW_MB=384) remain authoritative.)
+    static const uint64_t cap = (getenv("HOS_PS5_RENDER_MB") ? (uint64_t)atoi(getenv("HOS_PS5_RENDER_MB")) : 3072) << 20;
     static const uint64_t reserve = (getenv("HOS_PS5_RESERVE_MB") ? (uint64_t)atoi(getenv("HOS_PS5_RESERVE_MB")) : 2048) << 20;
     const uint64_t free_now = hos_ps5_direct_free();
     const uint64_t room = own + (free_now > reserve ? free_now - reserve : 0);

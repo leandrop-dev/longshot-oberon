@@ -9,6 +9,10 @@
 # eboot.bin, sce_sys/ and sce_module/; image.bin (made from your game by the lift) goes beside it, in dist/ only.
 set -euo pipefail
 export LC_ALL=C   # (issue 13: sort and comm below in one byte order, whatever the locale)
+# (macOS) sha256sum is GNU coreutils' and is named gsha256sum there: this keeps the call at the end unchanged
+if ! command -v sha256sum > /dev/null 2>&1 && command -v gsha256sum > /dev/null 2>&1; then
+    sha256sum() { gsha256sum "$@"; }
+fi
 work=$1 image=$2
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
 sdk=${PS5_PAYLOAD_SDK:?} vulkan=${PS5_VULKAN:?} ffmpeg=${PS5_FFMPEG:?}
@@ -17,7 +21,7 @@ deps=${PS5_DEPS:-$root/.local/ps5-deps}
 archive=${RADV_ARCHIVE:-$deps/radv/lib/libvulkan_radeon.ps5.a}
 [[ -f $archive ]] || archive=$vulkan/.deps/native/radv-release/lib/libvulkan_radeon.ps5.a
 export PS5_CLANG=${PS5_CLANG:-$(command -v clang)}
-tool="$vulkan/build/host/ps5-native-tool"
+tool=${PS5_NATIVE_TOOL:-$vulkan/build/host/ps5-native-tool}   # (macOS: the zip's is a Linux binary; link.py takes the same)
 native="$vulkan/tooling/native"
 param="$root/ps5/sce_sys/param.json"
 for file in "$archive" "$tool" "$param" "$sdk/bin/prospero-lld" "$vulkan/tools/radv-link.sh" "$vulkan/runtime/libc.prx" \
@@ -92,7 +96,8 @@ done | sort -u > "$work/link/exported.txt"
     comm -23 - "$work/link/exported.txt" | sed 's/.*/--defsym=&=0/' > "$work/link/weak.rsp"
 # shellcheck disable=SC2086  # (the second link takes PS5_LINK_EXTRA too: PS5_VK_PGO=gen's --no-dependent-libraries)
 [[ ! -s $work/link/weak.rsp ]] || link ${PS5_LINK_EXTRA:-} @"$work/link/weak.rsp"
-echo "linked: $(( $(stat -c %s "$work/link/llvm-pie.elf") >> 20 )) MB ($(( SECONDS - start )) s)"
+elf_size=$(if [ "$(uname)" = Darwin ]; then stat -f %z "$work/link/llvm-pie.elf"; else stat -c %s "$work/link/llvm-pie.elf"; fi)   # (macOS: BSD stat)
+echo "linked: $(( elf_size >> 20 )) MB ($(( SECONDS - start )) s)"
 # A title loads neither libkernel_sys's exports nor libScePosixForWebKit's: an import only their stubs define links,
 # and is null at run time (its first call jumps to address 0). Refuse it here, not on the console.
 null_imports=$(comm -23 \

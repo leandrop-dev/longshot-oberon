@@ -128,49 +128,57 @@ static uint64_t va_alloc(uint64_t size, uint64_t align) {
     return va;
 }
 
-/* (mkw-recomp) The memory pools one by one, as {guest start, size} pairs (at most max; the count is returned), and a
-   number that changes with them: the Vulkan back end imports each pool as host memory (gpu/vk/vk_memory.cpp) */
-int hos_gpu_pools(uint64_t (*out)[2], int max) {
-    LOCK();
-    int n = 0;
-    for (int i = 0; i < nmaps && n < max; i++)
-        if (maps[i].va == maps[i].guest) out[n][0] = maps[i].guest, out[n][1] = maps[i].size, n++;
-    UNLOCK();
-    return n;
-}
 uint32_t hos_gpu_maps_generation(void) { return (uint32_t)__atomic_load_n(&maps_generation, __ATOMIC_ACQUIRE); }
 
 /* The native NVN layer's memory pools (GPU address = guest address): mapped here only for the renderer's change
    tracking (hos_gpu_ptr resolves native addresses itself) */
-/* (and, for the change tracking, a list of their own counted by range: in the GPU mappings, keyed by start, a pool made
-   over another's memory replaced its entry or dropped the ones inside it, and the old pool's finalize then removed the
-   new one's. The CPU's writes to such a pool were never collected again: MK World's font cache kept the glyphs it had
-   first, the menus lost letters. The mappings stay as they were for the pools' imports, hos_gpu_pools) */
-typedef struct { uint64_t lo, hi; int n; } Tracked;
+/* (longshot #3435: counted by range in address order, each original range once however many pools share it, so a pool
+   made over another's memory never replaces or drops a live pool from hos_gpu_pools or change tracking) */
+typedef struct { uint64_t guest, size; int n; } Tracked;
 static Tracked *tracked;
 static int ntracked, captracked;
+static int tracked_at(uint64_t guest, uint64_t size) {
+    int a = 0, b = ntracked;
+    while (a < b) {
+        const int m = a + (b - a) / 2;
+        if (tracked[m].guest < guest || (tracked[m].guest == guest && tracked[m].size < size)) a = m + 1;
+        else b = m;
+    }
+    return a;
+}
 void hos_gpu_track(uint64_t guest, uint64_t size, int on) {
-    const uint64_t lo = guest & ~0xFFFULL, hi = (guest + size + 0xFFF) & ~0xFFFULL;
     LOCK();
     if (on) map_add(guest, size, guest);
     else map_remove(guest);
-    int i = 0;
-    while (i < ntracked && (tracked[i].lo != lo || tracked[i].hi != hi)) i++;
+    const int i = tracked_at(guest, size), found = i < ntracked && tracked[i].guest == guest && tracked[i].size == size;
     if (on) {
-        if (i < ntracked) tracked[i].n++;
+        if (found) tracked[i].n++;
         else {
             if (ntracked == captracked) {
                 captracked = captracked ? captracked * 2 : 256;
                 tracked = (Tracked *)realloc(tracked, (size_t)captracked * sizeof *tracked);
             }
-            tracked[ntracked++] = (Tracked){lo, hi, 1};
+            memmove(&tracked[i + 1], &tracked[i], (size_t)(ntracked - i) * sizeof *tracked);
+            tracked[i] = (Tracked){guest, size, 1};
+            ntracked++;
         }
-    } else if (i < ntracked && --tracked[i].n <= 0) {
-        tracked[i] = tracked[--ntracked];
+    } else if (found && --tracked[i].n <= 0) {
+        memmove(&tracked[i], &tracked[i + 1], (size_t)(ntracked - i - 1) * sizeof *tracked);
+        ntracked--;
     }
     maps_changed = 1;
     InterlockedIncrement(&maps_generation);
     UNLOCK();
+}
+
+/* (mkw-recomp / longshot #3435) The memory pools one by one, as {guest start, size} pairs in address order, each range
+   once however many pools share it (at most max, the lowest; the count is returned). */
+int hos_gpu_pools(uint64_t (*out)[2], int max) {
+    LOCK();
+    int n = 0;
+    for (int i = 0; i < ntracked && n < max; i++) out[n][0] = tracked[i].guest, out[n][1] = tracked[i].size, n++;
+    UNLOCK();
+    return n;
 }
 
 /* The guest memory the GPU can reach (every mapping's guest range, merged, page aligned), for the renderer's change
@@ -195,7 +203,10 @@ int hos_gpu_guest_ranges(uint64_t (*out)[2], int max) {
             merged[i][0] = maps[i].guest & ~0xFFFULL;
             merged[i][1] = (maps[i].guest + maps[i].size + 0xFFF) & ~0xFFFULL;
         }
-        for (int i = 0; i < ntracked; i++) merged[nmaps + i][0] = tracked[i].lo, merged[nmaps + i][1] = tracked[i].hi;
+        for (int i = 0; i < ntracked; i++) {
+            merged[nmaps + i][0] = tracked[i].guest & ~0xFFFULL;
+            merged[nmaps + i][1] = (tracked[i].guest + tracked[i].size + 0xFFF) & ~0xFFFULL;
+        }
         qsort(merged, (size_t)nall, sizeof *merged, cmp_range);
         nmerged = 0;
         /* ranges less than 16 MB apart are one: a GetWriteWatch call costs about what 16 MB of range does, and

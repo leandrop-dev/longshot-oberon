@@ -32,6 +32,7 @@
 #include "vk_texture.h"   // (upload_command_buffer)
 #include "vk_draw.h"      // (linux_pressure_shortfall)
 #include "vk_gprof.h"      // (RX_VK_PASS_TIMING)
+#include "import_dead.h"   // (imports no game pool covers given back)
 #include "import_hold.h"
 #include "import_reach.h"
 #include "mirror_budget.h"   // (mirror_budget's rule, by the card)
@@ -123,6 +124,9 @@ struct Pool {
     uint8_t trims = 0;
     uint64_t trim_epoch = 0;   // (the submission its range was last trimmed in)
     bool trimmed = false;
+    // (longshot, import_dead.h) outside every game pool since this recording (0: inside one at the last look), and the newest
+    // value the game had been handed then
+    uint64_t dead_value = 0, dead_pushed = 0;
     // (longshot) the write-back's diff: what guest memory holds of the pool, in VRAM, and the pages of it known to be so
     VkBuffer shadow = VK_NULL_HANDLE;
     VmaAllocation shadow_alloc = nullptr;
@@ -146,12 +150,47 @@ struct Pool {
 };
 uint64_t mem_rec_value = 0, mem_completed = 0, mem_play_value = 0;   // (the recording being made, GPU progress, and non-menu submits)
 
+// (longshot #3435) The game's pools, sorted by lo then hi. They may overlap, so lookups walk the `outer` chain to find an
+// enclosing pool around a short nested one while preserving PS5's unrounded `glo`/`ghi` bounds for game_pool_of.
 struct GuestPool {
+    static constexpr uint32_t kNone = UINT32_MAX;
     uint64_t lo = 0, hi = 0;   // (aligned outwards the same way, so an import covers what the lookup found)
     uint64_t glo = 0, ghi = 0;   // (the game's own pool, as it made it: game_pool_of)
+    uint32_t outer = kNone;    // (the index of the last pool before this one in the table whose end is past its start)
+    uint64_t reach = UINT64_MAX;   // (the furthest end of this pool and its outers' chain: a lookup stops where it's behind)
+
+    /// Each pool's outer and reach, in a table sorted by lo, then hi
+    static void link(std::vector<GuestPool>& pools) {
+        std::vector<uint32_t> open;   // (the pools whose end may be past a later one's start, the last one on top)
+        for (size_t i = 0; i < pools.size(); i++) {
+            while (!open.empty() && pools[open.back()].hi <= pools[i].lo) open.pop_back();   // (and past every later start)
+            pools[i].outer = open.empty() ? kNone : open.back();
+            pools[i].reach = open.empty() ? pools[i].hi : std::max(pools[i].hi, pools[open.back()].reach);
+            open.push_back((uint32_t)i);
+        }
+    }
+    /// The index of the pool holding [a, a + n): the last one starting at or below a when it does, else the nearest one below it
+    /// that does; -1 when none does or n is 0
+    static long holding(const std::vector<GuestPool>& pools, uint64_t a, uint64_t n) {
+        if (!n) return -1;
+        const auto at = std::upper_bound(pools.begin(), pools.end(), a, [](uint64_t v, const GuestPool& p) { return v < p.lo; });
+        for (uint32_t i = at == pools.begin() ? kNone : (uint32_t)(at - pools.begin() - 1); i != kNone; i = pools[i].outer) {
+            if (pools[i].reach <= a || pools[i].reach - a < n) break;   // (no pool left on the chain reaches a + n)
+            if (pools[i].hi > a && pools[i].hi - a >= n) return (long)i;
+        }
+        return -1;
+    }
+    /// Whether a pool overlaps [a, b)
+    static bool overlapping(const std::vector<GuestPool>& pools, uint64_t a, uint64_t b) {
+        const auto at = std::lower_bound(pools.begin(), pools.end(), b, [](const GuestPool& p, uint64_t v) { return p.lo < v; });
+        for (uint32_t i = at == pools.begin() ? kNone : (uint32_t)(at - pools.begin() - 1); i != kNone && pools[i].reach > a;
+             i = pools[i].outer)
+            if (pools[i].hi > a) return true;
+        return false;
+    }
 };
 
-std::vector<GuestPool> guest_pools;   // by lo, from the host
+std::vector<GuestPool> guest_pools;   // by lo, then hi, from the host, linked (GuestPool::link); they may overlap
 std::atomic<uint64_t> guest_pools_gen{1};   // (bumped when that table is replaced: a span cached without the lock goes stale)
 std::map<uint64_t, Pool> imported;    // by lo, made on first use
 Pool* last_pool = nullptr;            // (the last pool_of hit: draws in a row bind buffers of the same pools)
@@ -167,9 +206,11 @@ std::map<uint64_t, Pool>::iterator imported_add(const Pool& p) {
     if (added) it->second.last_play = mem_play_value, live_reach.add(p.hi - p.lo);
     return it;
 }
+uint64_t imports_taken = 0;   // (longshot #3494: imported_take's count: memory_rb_refresh's kept plan sees one gone)
 /// An import out of the table, its node (and the Pool in it) kept where it is, no longer counted (pools_mu held)
 std::map<uint64_t, Pool>::node_type imported_take(std::map<uint64_t, Pool>::iterator it) {
     live_reach.remove(it->second.hi - it->second.lo);
+    imports_taken++;
     return imported.extract(it);
 }
 #ifdef _WIN32
@@ -732,7 +773,9 @@ void memory_sync() {
     if (g == generation) return;
     generation = g;
     static thread_local std::vector<std::array<uint64_t, 2>> list(8192);
-    const int n = host->gpu_pools(reinterpret_cast<uint64_t(*)[2]>(list.data()), (int)list.size());
+    int n;   // (longshot #3435: a full list left the highest pools out, so it is asked again, twice as long)
+    while ((n = host->gpu_pools(reinterpret_cast<uint64_t(*)[2]>(list.data()), (int)list.size())) == (int)list.size())
+        list.resize(list.size() * 2);
     // (2026-11-26, HK1, RX_VK_HEAP_KEEP; =0 off) the table made into the one replaced last time, kept: not a new ~140 KB block every
     // change of the mappings and the old one freed (47.log: ~1.1 GB a run made and freed here). Under sync_mu
     static std::vector<GuestPool> spare;
@@ -748,7 +791,8 @@ void memory_sync() {
         p.glo = list[i][0], p.ghi = list[i][0] + list[i][1];
         next.push_back(p);
     }
-    std::sort(next.begin(), next.end(), [](const GuestPool& a, const GuestPool& b) { return a.lo < b.lo; });
+    std::sort(next.begin(), next.end(), [](const GuestPool& a, const GuestPool& b) { return a.lo != b.lo ? a.lo < b.lo : a.hi < b.hi; });
+    GuestPool::link(next);   // (longshot #3435: the lookups' way past a short pool inside a long one)
     {   // (longshot) a line for each pool that came outside the page table's windows, the first 30 of them
         std::lock_guard ck(page_census_mu);
         for (const std::string& line : page_census.refresh(next)) logf("%s", line.c_str());
@@ -1398,7 +1442,9 @@ void refresh_pool_ranges_locked() {   // (cap_ranges_mu held)
     initialized = true;
     pool_cap_gen = g, pool_cap_built = captures_made;
     static std::vector<std::array<uint64_t, 2>> list(8192);
-    const int n = host->gpu_pools(reinterpret_cast<uint64_t(*)[2]>(list.data()), (int)list.size());
+    int n;   // (longshot #3435: a full list left the highest pools out, so it is asked again, twice as long)
+    while ((n = host->gpu_pools(reinterpret_cast<uint64_t(*)[2]>(list.data()), (int)list.size())) == (int)list.size())
+        list.resize(list.size() * 2);
     std::vector<std::pair<uint64_t, uint64_t>> v;
     std::unordered_map<uint64_t, uint64_t> seen;
     v.reserve((size_t)std::max(n, 0));
@@ -1538,11 +1584,9 @@ void memory_note_texture_upload(uint64_t guest, uint64_t size) {
     uint64_t lo, hi;
     {   // (the pool it is in, when that is at most 256 MB; else the 2 MB regions it spans)
         std::lock_guard lk(pools_mu);
-        auto it = std::upper_bound(guest_pools.begin(), guest_pools.end(), guest,
-                                   [](uint64_t g, const GuestPool& p) { return g < p.lo; });
-        if (it != guest_pools.begin() && guest >= std::prev(it)->lo && guest + size <= std::prev(it)->hi &&
-            std::prev(it)->hi - std::prev(it)->lo <= (256ull << 20)) {
-            lo = std::prev(it)->lo, hi = std::prev(it)->hi;
+        const long at = GuestPool::holding(guest_pools, guest, size);
+        if (at >= 0 && guest_pools[at].hi - guest_pools[at].lo <= (256ull << 20)) {
+            lo = guest_pools[at].lo, hi = guest_pools[at].hi;
         } else {
             lo = guest & ~((2ull << 20) - 1), hi = (guest + size + (2ull << 20) - 1) & ~((2ull << 20) - 1);
         }
@@ -2579,8 +2623,17 @@ bool memory_rb_writers(uint64_t guest, uint64_t size, RbWriter& first, RbWriter&
     }
     return any;
 }
+// (longshot #3438) the newest recording value so far: a held submission resumed later (resume_queue) records with its own, older value
+uint64_t mem_rec_high = 0;
+// (longshot #3438) the newest value up to which every submission is replayed whole: a queue stopped at an event wait holds it back
+// while other queues record on (vk_replay.cpp's signaled; import_dead.h)
+uint64_t mem_replayed = 0;
+void memory_replayed_through(uint64_t value) {
+    if (value > mem_replayed) mem_replayed = value;
+}
 void memory_recording_value(uint64_t value, uint64_t completed) {
     mem_rec_value = value;
+    if (value > mem_rec_high) mem_rec_high = value;
     if (completed > mem_completed) mem_completed = completed;
     if (!hos_oot_menu_pages()) mem_play_value++;   // (IMPORT_EVICT_FIX: pause/panel menus do not age live buffer imports; MC1: nor their pages)
 }
@@ -3633,10 +3686,7 @@ void bg_drain() {
 void prefetch_chunks(uint64_t lo, uint64_t hi, uint64_t chunk) {
     static const int n = getenv("RX_VK_PREFETCH_CHUNKS") ? std::max(0, atoi(getenv("RX_VK_PREFETCH_CHUNKS"))) : 0;
     if (n <= 0 || !chunk || !dev.external_memory_host || hi <= lo) return;
-    auto in_game_pool = [](uint64_t a, uint64_t b) {
-        auto g = std::lower_bound(guest_pools.begin(), guest_pools.end(), b, [](const GuestPool& p, uint64_t v) { return p.lo < v; });
-        return g != guest_pools.begin() && std::prev(g)->hi > a;
-    };
+    auto in_game_pool = [](uint64_t a, uint64_t b) { return GuestPool::overlapping(guest_pools, a, b); };
     auto imported_over = [](uint64_t a, uint64_t b) {
         for (auto o = imported.lower_bound(b); o != imported.begin();) {
             --o;
@@ -3764,11 +3814,9 @@ void span_game_pools(uint64_t& lo, uint64_t& hi, uint64_t chunk) {
 Pool* pool_lookup(uint64_t guest, uint64_t size) {
     if (guest_pools.empty()) return nullptr;
     bg_drain();
-    auto it = std::upper_bound(guest_pools.begin(), guest_pools.end(), guest,
-                               [](uint64_t a, const GuestPool& p) { return a < p.lo; });
-    if (it == guest_pools.begin()) return nullptr;
-    --it;
-    if (guest < it->lo || guest >= it->hi || !size || size > it->hi - guest) return nullptr;
+    const long held = GuestPool::holding(guest_pools, guest, size);   // (longshot #3435: the game pool holding the range)
+    if (held < 0) return nullptr;
+    const auto it = guest_pools.begin() + held;
     const uint64_t chunk = import_chunk();
     const GuestPool range = chunk ? GuestPool{guest, guest + size} : *it;
     auto covering = [&]() {   // (the import holding the whole range: the last one starting at or below it, or one further down)
@@ -3946,10 +3994,7 @@ int64_t st_async_sent, st_async_copies;
 bool import_in_background(uint64_t guest, uint64_t size) {
     if (guest_pools.empty() || !size || !dev.external_memory_host) return false;
     bg_drain();
-    auto it = std::upper_bound(guest_pools.begin(), guest_pools.end(), guest, [](uint64_t a, const GuestPool& p) { return a < p.lo; });
-    if (it == guest_pools.begin()) return false;
-    --it;
-    if (guest < it->lo || guest >= it->hi || size > it->hi - guest) return false;
+    if (GuestPool::holding(guest_pools, guest, size) < 0) return false;
     const uint64_t chunk = import_chunk();
     if (!chunk || guest + size > UINT64_MAX - chunk) return false;
     for (auto c = imported.upper_bound(guest); c != imported.begin();) {   // (covered: by the last one at or below it, or further down)
@@ -4715,11 +4760,127 @@ void memory_rb_segments_begin(uint64_t base, uint64_t n) {
     std::lock_guard lk(pools_mu);
     rb_segs = {mirror_epoch, base, n, 0};
 }
+namespace {
+// (longshot #3494) memory_rb_refresh's plan: the pool each readback page is in and each pool's copies, merged.
+// Kept between recordings and rebuilt only when rb_pages, imported pools, or a seen pool's mirror/range changes.
+// RX_VK_RB_REFRESH_PLAN: 0 made every refresh, 1 (default) kept, check/2 compared.
+struct RbPlan {
+    struct Seen { Pool* p; uint64_t lo, hi; bool mirrored; };
+    struct Run { Pool* p; int64_t pages; std::vector<VkBufferCopy> rs; };
+    bool made = false;
+    bool copies = false;
+    uint64_t taken = 0, oldest = 0;
+    size_t pools = 0, pages = 0;
+    int64_t eligible = 0;
+    std::vector<Seen> seen;
+    std::vector<Run> runs;
+};
+std::atomic<int64_t> st_rb_plan_made{0}, st_rb_plan_kept{0}, st_rb_plan_checked{0}, st_rb_plan_mismatches{0}, st_rb_plan_copying{0};
+int64_t st_rb_plan_ns[2], st_rb_plan_timed[2];
+int rb_plan_mode() {
+    static const int m = [] {
+        const char* e = getenv("RX_VK_RB_REFRESH_PLAN");
+        const int v = !e || !*e ? 1 : !strcmp(e, "check") || !strcmp(e, "2") ? 2 : env_value_off(e) ? 0 : 1;
+        logf("vk: RX_VK_RB_REFRESH_PLAN=%s: the readback pages' copies %s", v == 2 ? "check" : v ? "1" : "0",
+             v == 2 ? "planned at every refresh and compared with the kept plan"
+                    : v ? "planned again only when their pages or pools change" : "planned at every refresh");
+        return v;
+    }();
+    return m;
+}
+void rb_plan_make(RbPlan& plan, bool keep, bool runs = true) {
+    std::map<Pool*, std::vector<VkBufferCopy>> by_pool;
+    plan.seen.clear(), plan.runs.clear();
+    plan.eligible = 0, plan.oldest = mirror_epoch, plan.copies = runs;
+    for (auto it = rb_pages.begin(); it != rb_pages.end();) {
+        if (it->second + 600 < mirror_epoch) { it = rb_pages.erase(it); continue; }
+        plan.oldest = std::min(plan.oldest, it->second);
+        const uint64_t g = (uint64_t)it->first << kPageShift;
+        ++it;
+        auto pit = imported.upper_bound(g);
+        if (pit == imported.begin()) continue;
+        --pit;
+        Pool& p = pit->second;
+        const bool copied = g >= p.lo && g < p.hi && p.mstate == Pool::MIRROR_ON && p.mirror;
+        plan.eligible += copied;
+        if (!keep && !(copied && runs)) continue;
+        std::vector<VkBufferCopy>& rs = by_pool[&p];
+        if (copied && runs) {
+            const uint64_t a = g - p.lo, b = std::min(g + 4096, p.hi) - p.lo;
+            rs.push_back({a, a, b - a});
+        }
+    }
+    for (auto& [pp, rs] : by_pool) {
+        if (keep) plan.seen.push_back({pp, pp->lo, pp->hi, pp->mstate == Pool::MIRROR_ON && pp->mirror});
+        if (rs.empty()) continue;
+        const int64_t pages = (int64_t)rs.size();
+        std::sort(rs.begin(), rs.end(), [](const VkBufferCopy& x, const VkBufferCopy& y) { return x.srcOffset < y.srcOffset; });
+        size_t k = 0;
+        for (size_t i = 1; i < rs.size(); i++)
+            if (rs[k].srcOffset + rs[k].size == rs[i].srcOffset) rs[k].size += rs[i].size;
+            else rs[++k] = rs[i];
+        rs.resize(k + 1);
+        plan.runs.push_back({pp, pages, std::move(rs)});
+    }
+    plan.made = true;
+    plan.taken = imports_taken, plan.pools = imported.size(), plan.pages = rb_pages.size();
+}
+bool rb_plan_fresh(RbPlan& plan) {
+    if (plan.made && plan.oldest + 600 < mirror_epoch) {
+        uint64_t oldest = mirror_epoch;
+        for (const auto& kv : rb_pages) oldest = std::min(oldest, kv.second);
+        if (oldest + 600 >= mirror_epoch) plan.oldest = oldest;
+    }
+    if (!plan.made || plan.taken != imports_taken || plan.pools != imported.size() ||
+        plan.pages != rb_pages.size() || plan.oldest + 600 < mirror_epoch)
+        return false;
+    for (const RbPlan::Seen& s : plan.seen)
+        if (s.p->lo != s.lo || s.p->hi != s.hi || (s.p->mstate == Pool::MIRROR_ON && s.p->mirror) != s.mirrored) return false;
+    return true;
+}
+bool rb_plan_same(const RbPlan& x, const RbPlan& y) {
+    if (x.eligible != y.eligible || x.pages != y.pages) return false;
+    if (!x.copies || !y.copies) return true;
+    if (x.runs.size() != y.runs.size()) return false;
+    for (size_t i = 0; i < x.runs.size(); i++) {
+        const RbPlan::Run &a = x.runs[i], &b = y.runs[i];
+        if (a.p != b.p || a.pages != b.pages || a.rs.size() != b.rs.size()) return false;
+        for (size_t k = 0; k < a.rs.size(); k++)
+            if (a.rs[k].srcOffset != b.rs[k].srcOffset || a.rs[k].dstOffset != b.rs[k].dstOffset || a.rs[k].size != b.rs[k].size)
+                return false;
+    }
+    return true;
+}
+const RbPlan& rb_plan_check(const RbPlan& kept, bool fresh, bool runs) {
+    if (!fresh) return kept;
+    static RbPlan now;
+    rb_plan_make(now, false, runs);
+    st_rb_plan_checked++;
+    st_rb_plan_copying += !now.runs.empty();
+    if (!rb_plan_same(kept, now) && st_rb_plan_mismatches++ == 0)
+        logf("vk: RX_VK_RB_REFRESH_PLAN=check: the first mismatch, submission %llu: the kept plan copies %lld pages of %zu "
+             "pools, a plan made now %lld pages of %zu", (unsigned long long)mirror_epoch, (long long)kept.eligible,
+             kept.runs.size(), (long long)now.eligible, now.runs.size());
+    return now;
+}
+void rb_plan_log() {
+    static int64_t logged_ms = 0;
+    if (const int64_t ms = import_now_ms(); ms - logged_ms >= 5000) {
+        logged_ms = ms;
+        logf("vk: RX_VK_RB_REFRESH_PLAN=check: %lld kept plans checked, %lld mismatches (plans made %lld: one a refresh); %lld of "
+             "the plans checked copy pages; buffer mirrors %s, %lld made and not freed",
+             (long long)st_rb_plan_checked.load(), (long long)st_rb_plan_mismatches.load(), (long long)st_rb_plan_made.load(),
+             (long long)st_rb_plan_copying.load(), mirror_on() ? "on" : "off", (long long)(st_mirrors - st_mirrors_freed));
+    }
+}
+}
 /// Records the refresh copies into the submission's upload command buffer; true when it recorded any
 bool memory_rb_refresh(VkCommandBuffer up) {
     std::lock_guard lk(pools_mu);
     static const bool each = env_on("RX_VK_RB_REFRESH_EACH");
     static const bool follow_stores = env_on("RX_VK_FOLLOW_STORES");
+    static const int plan_mode = rb_plan_mode();
+    if (plan_mode == 2) rb_plan_log();
     const bool joined = !each && rb_joined && rb_joined == mirror_epoch;
     const uint64_t seg = texture_segment();
     bool ahead_made = !follow_stores;   // (every recording ahead of this one in the queue made, and what they may write known)
@@ -4734,6 +4895,46 @@ bool memory_rb_refresh(VkCommandBuffer up) {
     // pools at every recording. The pages not read for a while still go, every 64th time)
     static uint32_t unmirrored = 0;
     if (st_mirrors == st_mirrors_freed && (++unmirrored & 63)) return false;   // (made and freed: a sparse mirror may hold no byte yet)
+    const bool has_seg_hazards = joined && ahead_made && rb_hazards_epoch == mirror_epoch && !rb_hazards.empty();
+    if (!has_seg_hazards) {
+        static RbPlan kept, each_plan;
+        RbPlan& plan = plan_mode ? kept : each_plan;
+        const bool hold = joined && !ahead_made;
+        static uint32_t planned = 0;
+        const bool timed = (++planned * 0x9E3779B9u) >> 28 == 0;
+        const auto t0 = timed ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        const bool fresh = plan_mode && rb_plan_fresh(kept) && (kept.copies || hold);
+        if (!fresh) rb_plan_make(plan, plan_mode != 0, !hold);
+        (fresh && plan_mode == 1 ? st_rb_plan_kept : st_rb_plan_made)++;
+        const RbPlan& use = plan_mode == 2 ? rb_plan_check(kept, fresh, !hold) : plan;
+        if (timed) {
+            const int k = !(fresh && plan_mode == 1);
+            st_rb_plan_ns[k] += std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
+            st_rb_plan_timed[k]++;
+        }
+        if (hold) {
+            st_rb_held += use.eligible;
+            return false;
+        }
+        if (use.runs.empty()) return false;
+        full_barrier(up);
+        GprofSpan gp(up, "rbrefresh copies (readback pages guest -> mirror)");
+        gp.items = 0;
+        for (const auto& [pp, pages, rs] : use.runs) {
+            st_rb_refresh += pages;
+            vkCmdCopyBuffer(up, pp->buffer, pp->mirror, (uint32_t)rs.size(), rs.data());
+            gp.items += (int)rs.size();
+            for (const VkBufferCopy& r : rs) gp.bytes += r.size;
+        }
+        static std::atomic<int64_t> n{0};
+        if (++n % 3000 == 1)
+            logf("vk: readback pages refreshed from guest memory: %lld pages so far (%lld held: may be written ahead in their submission); "
+                 "their plan kept %lld times (%.2f us each), made %lld (%.2f us each; about a 16th of each timed) (RX_VK_RB_REFRESH_PLAN)",
+                 (long long)st_rb_refresh.load(), (long long)st_rb_held.load(), (long long)st_rb_plan_kept.load(),
+                 st_rb_plan_timed[0] ? st_rb_plan_ns[0] / 1e3 / st_rb_plan_timed[0] : 0.0, (long long)st_rb_plan_made.load(),
+                 st_rb_plan_timed[1] ? st_rb_plan_ns[1] / 1e3 / st_rb_plan_timed[1] : 0.0);
+        return true;
+    }
     auto written_ahead = [&](uint64_t lo, uint64_t hi) {   // (may be, by a recording ahead of this one in its submission)
         if (rb_hazards_epoch != mirror_epoch) return false;
         for (const RbHazard& h : rb_hazards)
@@ -4891,22 +5092,19 @@ void publish_cap_ranges() {
 // bare entries stopped there, the grass's programs read their records 12-18 MB further on as 0 and culled every blade
 static bool game_pool_of(uint64_t gpu, uint64_t& lo, uint64_t& hi) {   // (pools_mu held)
     if (gpu >= (1ull << 40) || guest_pools.empty()) return false;
-    auto it = std::upper_bound(guest_pools.begin(), guest_pools.end(), gpu, [](uint64_t a, const GuestPool& p) { return a < p.lo; });
-    if (it == guest_pools.begin()) return false;
-    --it;
-    // (PS5_Hookshot) the game's own pool, not the span an import of it takes. The PS5 imports in 16 KB steps and the game's pools
-    // are whole 4 KB pages laid end to end: rounded outwards each "pool" ran up to 12 KB into the next, and a table entry bound
-    // "to its pool's end" lay over the next entry's buffer, as it does on no PC. The rounded spans overlap, so the pool that holds
-    // the address is looked for among the ones just below it
-    for (auto g = it; ; --g) {
-        if (gpu >= g->glo && gpu < g->ghi) {
-            lo = g->glo, hi = g->ghi;
+    // (PS5_Hookshot + #3435) the game's own pool (glo..ghi), not the 16 KB rounded span an import takes, walking the outer chain
+    // so both adjacent 16 KB rounded overlaps and nested short pools find the exact enclosing pool
+    const auto at = std::upper_bound(guest_pools.begin(), guest_pools.end(), gpu, [](uint64_t a, const GuestPool& p) { return a < p.lo; });
+    for (uint32_t i = at == guest_pools.begin() ? GuestPool::kNone : (uint32_t)(at - guest_pools.begin() - 1);
+         i != GuestPool::kNone && guest_pools[i].reach > gpu; i = guest_pools[i].outer) {
+        if (gpu >= guest_pools[i].glo && gpu < guest_pools[i].ghi) {
+            lo = guest_pools[i].glo, hi = guest_pools[i].ghi;
             return true;
         }
-        if (g == guest_pools.begin() || it - g >= 8) break;
     }
-    if (gpu < it->lo || gpu >= it->hi) return false;
-    lo = it->lo, hi = it->hi;   // (in the rounding only: as before)
+    const long held = GuestPool::holding(guest_pools, gpu, 1);
+    if (held < 0) return false;
+    lo = guest_pools[held].lo, hi = guest_pools[held].hi;   // (in the rounding margin only: as before)
     return true;
 }
 /// True when gpu sits in [lo, hi) and that span was cached from the guest-pool table this generation still is.
@@ -4971,13 +5169,13 @@ uint64_t gpu_pool_piece(uint64_t gpu, uint64_t n, bool& in_pool) {
     if (!n) return 0;
     ParLock plk;   // (before pools_mu, always)
     std::lock_guard lk(pools_mu);
-    // (pool_lookup's pool: the last one starting at or below guest)
-    const auto it = std::upper_bound(guest_pools.begin(), guest_pools.end(), guest, [](uint64_t a, const GuestPool& p) { return a < p.lo; });
-    if (it != guest_pools.begin() && guest < (it - 1)->hi) {
+    // (pool_lookup's pool, GuestPool::holding: a piece up to its end is held by it, so the lookup finds that same pool for it)
+    if (const long at = GuestPool::holding(guest_pools, guest, 1); at >= 0) {
         in_pool = true;
-        return std::min(n, (it - 1)->hi - guest);
+        return std::min(n, guest_pools[at].hi - guest);
     }
-    return it == guest_pools.end() ? n : std::min(n, it->lo - guest);
+    const auto it = std::upper_bound(guest_pools.begin(), guest_pools.end(), guest, [](uint64_t a, const GuestPool& p) { return a < p.lo; });
+    return it == guest_pools.end() ? n : std::min(n, it->lo - guest);   // (no pool: up to the next one's start)
 }
 
 // (pools leaving, a mirror made, or the next submission: a remembered read binding is looked up again)
@@ -5269,6 +5467,10 @@ retired_give_back::Mode retired_mode() {
     }();
     return m;
 }
+// (longshot #3438) the last system-heap probe wanted bytes back: retired_imports_give_back's where retired imports wait, else
+// imports_give_back's. It shortens the wait of imports outside every game pool (import_dead.h) and of the idle ones given
+// back where they wait (pools_mu)
+static bool import_heap_pressed = false;
 void retired_imports_give_back() {   // (pools_mu held)
     using retired_give_back::Mode;
     const Mode mode = retired_mode();
@@ -5291,6 +5493,7 @@ void retired_imports_give_back() {   // (pools_mu held)
         uint64_t used = 0, budget = 0;
         if (++calls % 16 == 0 && system_heap_usage(&used, &budget))
             want = retired_give_back::want(retired_give_back::settled(used, dead_import_bytes), budget, high, low);
+        if (calls % 16 == 0) import_heap_pressed = want > 0;
     }
     const int64_t now = mode == Mode::GRACE ? import_now_ms() : 0;
     uint64_t retired_bytes = 0;
@@ -5326,10 +5529,19 @@ void retired_imports_give_back() {   // (pools_mu held)
         logged_epoch = mirror_epoch;
         logf("vk: retired pools: %zu walked, %zu set aside (RX_VK_RETIRED_COMPACT=0: none)", retired_pools.size(), retired_done.size());
         uint64_t live_bytes = 0;   // (only this line reads it: every live pool walked for it at every part, before)
-        for (auto& [lo, p] : imported) live_bytes += p.hi - p.lo;
-        logf("vk: imports: %zu live (%llu MB), %zu retired still imported (%llu MB), %llu retired given back (%llu MB)",
+        // (longshot #3438) and of the live ones, those no game pool overlaps any more and those unbound 600+ submissions
+        size_t outside_n = 0, idle_n = 0;
+        uint64_t outside_bytes = 0, idle_bytes = 0;
+        for (auto& [lo, p] : imported) {
+            live_bytes += p.hi - p.lo;
+            if (!GuestPool::overlapping(guest_pools, p.lo, p.hi)) outside_n++, outside_bytes += p.hi - p.lo;
+            if (mem_rec_value - std::min(mem_rec_value, p.last_value) >= 600) idle_n++, idle_bytes += p.hi - p.lo;
+        }
+        logf("vk: imports: %zu live (%llu MB), %zu retired still imported (%llu MB), %llu retired given back (%llu MB); outside "
+             "every game pool %zu (%llu MB); unbound 600+ submissions %zu (%llu MB)",
              imported.size(), (unsigned long long)(live_bytes >> 20), retired_alive, (unsigned long long)(retired_bytes >> 20),
-             (unsigned long long)st_retired_imports_freed, (unsigned long long)(st_retired_import_bytes_freed >> 20));
+             (unsigned long long)st_retired_imports_freed, (unsigned long long)(st_retired_import_bytes_freed >> 20), outside_n,
+             (unsigned long long)(outside_bytes >> 20), idle_n, (unsigned long long)(idle_bytes >> 20));
         if (import_census::on() && import_census::buf_bits && import_census::tex_bits) {   // (IC1)
             uint64_t buf = 0, tex_only = 0, neither = 0, pools_no_buf = 0, bytes_no_buf = 0;
             for (auto& [lo2, p] : imported) {
@@ -5449,6 +5661,77 @@ int64_t st_imports_evicted = 0;
 uint64_t st_import_bytes_evicted = 0;
 constexpr uint64_t kImportIdle = 600;
 
+/// An import out of the table, to be freed once the GPU is past this recording, or (wait) after the wait retired imports have
+/// where they wait (imports_give_back): its page-table entries 0 in this recording's uploads, its memory still counted as
+/// imported (memory_guest_imported) until it is freed (pools_mu held)
+void import_evict(std::map<uint64_t, Pool>::iterator it, bool wait) {
+    Pool& p = it->second;
+    guest_pages_set(p.lo, p.hi, 0);
+    // (this submission's recording is being made: freed once it is done. A held submission resumed records an older value than
+    // the newest, but no signal passes a held submission's value before it is recorded (finish_recording signals only as far
+    // as no older submission is unfinished), so the GPU at this value has run these uploads, the page table's 0s among them)
+    p.retired_value = mem_rec_value;
+    if (wait) p.retired_value = ~0ull, p.retired_ms = import_now_ms();   // (AMD, Intel on Windows: after the wait, below)
+    evicted_import_bytes += p.hi - p.lo;
+    evicted_pools.push_back(imported_take(it));
+}
+/// After imports left the table: the bindings' caches and the capture's ranges forget them (pools_mu held)
+void imports_table_changed() {
+    pools_gen++;
+    last_pool = nullptr;
+    std::fill(std::begin(pool_cache), std::end(pool_cache), nullptr);
+    if (mirror_on()) publish_cap_ranges();
+}
+// (longshot #3438, import_dead.h) The imports no game pool covers any more, given back by import_evict once import_dead's wait
+// is over (600 submissions, or 60 under memory pressure): unmirrored only, GPU past its last binding, replay past dead_pushed.
+// RX_VK_DEAD_IMPORTS=0: off
+int64_t st_dead_imports = 0;
+uint64_t st_dead_import_bytes = 0;
+/// The memory pressure that shortens the waits of imports given back: PS5 direct-memory pressure, system-heap pressure, or Linux
+/// RAM hold shortfall (pools_mu held)
+bool imports_pressed() {
+#ifdef __PROSPERO__
+    if (hos_ps5_mem_emergency() || hos_ps5_direct_room() < ps5_tex_reserve() + (256ull << 20)) return true;
+#endif
+    return import_heap_pressed || linux_pressure_shortfall() != 0;
+}
+void imports_dead_give_back() {   // (pools_mu held)
+    static const bool on = [] {
+        const char* v = getenv("RX_VK_DEAD_IMPORTS");
+        return !v || !env_value_off(v);
+    }();
+    static uint64_t calls = 0;
+    const retired_give_back::Mode mode = retired_mode();
+    if (!on || mode == retired_give_back::Mode::KEEP || ++calls % 16) return;
+    if (guest_pools.empty()) return;   // (no pool table from the host: nothing can be told outside it)
+    const uint64_t handed = vk_values_handed();
+    const bool pressed = imports_pressed();
+    const uint64_t rec = std::max(mem_rec_value, mem_rec_high);
+    std::vector<std::map<uint64_t, Pool>::iterator> victims;
+    for (auto it = imported.begin(); it != imported.end(); ++it) {
+        Pool& p = it->second;
+        if ((p.mstate != Pool::MIRROR_NONE && p.mstate != Pool::MIRROR_REFUSED) || GuestPool::overlapping(guest_pools, p.lo, p.hi)) {
+            p.dead_value = 0;
+            continue;
+        }
+        if (!p.dead_value) {
+            p.dead_value = std::max<uint64_t>(rec, 1), p.dead_pushed = handed;
+            continue;
+        }
+        if (import_dead::due(p.dead_value, p.dead_pushed, rec, mem_replayed, p.last_value, mem_completed, pressed)) victims.push_back(it);
+    }
+    if (victims.empty()) return;
+    const bool wait = mode == retired_give_back::Mode::GRACE;
+    uint64_t bytes = 0;
+    for (auto it : victims) bytes += it->second.hi - it->second.lo, import_evict(it, wait);
+    imports_table_changed();
+    st_dead_imports += (int64_t)victims.size(), st_dead_import_bytes += bytes;
+    static int logged;
+    if (logged++ < 40 || logged % 64 == 0)
+        logf("vk: %zu imports outside every game pool given back (%llu MB)%s; %lld (%llu MB) in all (RX_VK_DEAD_IMPORTS)",
+             victims.size(), (unsigned long long)(bytes >> 20), pressed ? " under memory pressure" : "", (long long)st_dead_imports,
+             (unsigned long long)(st_dead_import_bytes >> 20));
+}
 void imports_give_back() {   // (pools_mu held)
     while (!evicted_pools.empty() && evicted_pools.front().mapped().retired_value <= mem_completed) {
         Pool& p = evicted_pools.front().mapped();
@@ -5479,17 +5762,22 @@ void imports_give_back() {   // (pools_mu held)
 #endif
     static const int high = std::clamp(env_int("RX_VK_IMPORT_HIGH", high_default), 0, 100);
     static const int low = std::clamp(env_int("RX_VK_IMPORT_LOW", 75), 10, 95);
-    const bool grace = retired_mode() == retired_give_back::Mode::GRACE;
-    uint64_t evicted_waiting = 0;
+    // (longshot #3438, import_dead.h) With RX_VK_KEEP_RETIRED=1 they wait too; under pressure the wait shortens to floor_ms
+    const bool grace = retired_mode() != retired_give_back::Mode::AT_ONCE;
     if (grace) {
-        static const int64_t wait_ms = (int64_t)std::max(1, env_int("RX_VK_RETIRE_SECS", 30)) * 1000;
+        static const uint64_t wait_ms = (uint64_t)std::max(1, env_int("RX_VK_RETIRE_SECS", 30)) * 1000;
+        static const uint64_t floor_ms = (uint64_t)std::max(0, env_int("RX_VK_RETIRE_MIN_SECS", 2)) * 1000;
         const int64_t now = import_now_ms();
+        const bool pressed = imports_pressed();
         for (auto& nh : evicted_pools) {
             Pool& p = nh.mapped();
-            if (p.retired_value == ~0ull && now - p.retired_ms >= wait_ms) p.retired_value = mem_rec_value;   // (its wait is over)
-            if (p.retired_value == ~0ull) evicted_waiting += p.hi - p.lo;
+            if (p.retired_value == ~0ull && retired_give_back::due(retired_give_back::Mode::GRACE,
+                                                                   (uint64_t)std::max<int64_t>(0, now - p.retired_ms), wait_ms,
+                                                                   floor_ms, pressed))
+                p.retired_value = mem_rec_value;   // (its wait is over)
         }
     }
+    const uint64_t evicted_going = grace ? evicted_import_bytes : 0;
     static uint64_t calls = 0;
     if (high <= 0 || ++calls % 16) return;   // (the driver asked every 16 submissions)
     // (2026-12-02, IMPORT_EVICT_FIX) Never evict live world buffer imports while the game's pause/panel menu is open:
@@ -5542,8 +5830,9 @@ void imports_give_back() {   // (pools_mu held)
             return true;
         }();
         (void)logged_cfg;
+        if (retired_mode() != retired_give_back::Mode::GRACE) import_heap_pressed = retired_give_back::want(used, cap, high, low) > 0;
         if (retired_mode() == retired_give_back::Mode::GRACE) used = retired_give_back::settled(used, dead_import_bytes);
-        if (grace) used = retired_give_back::settled(used, evicted_waiting);
+        used = retired_give_back::settled(used, evicted_going);
         want = retired_give_back::want(used, cap, high, low);
     }
     uint64_t over_seq = 0;
@@ -5574,14 +5863,9 @@ void imports_give_back() {   // (pools_mu held)
     int n = 0;
     for (auto it : idle) {
         if (freed >= want_bytes) break;
-        Pool& p = it->second;
-        guest_pages_set(p.lo, p.hi, 0);
-        p.retired_value = mem_rec_value;   // (this submission's recording is being made: freed once it is done)
-        if (grace) p.retired_value = ~0ull, p.retired_ms = import_now_ms();   // (AMD, Intel on Windows: after the wait, above)
-        freed += p.hi - p.lo;
-        evicted_import_bytes += p.hi - p.lo;
+        freed += it->second.hi - it->second.lo;
         n++;
-        evicted_pools.push_back(imported_take(it));
+        import_evict(it, grace);
     }
     if (for_linux) episode_given += freed - std::min(freed, want);
     if (!n) {
@@ -5596,10 +5880,7 @@ void imports_give_back() {   // (pools_mu held)
         }
         return;
     }
-    pools_gen++;
-    last_pool = nullptr;
-    std::fill(std::begin(pool_cache), std::end(pool_cache), nullptr);
-    if (mirror_on()) publish_cap_ranges();
+    imports_table_changed();
     st_imports_evicted += n, st_import_bytes_evicted += freed;
     if (for_linux) {
         static int logged_linux;
@@ -5749,6 +6030,7 @@ void memory_begin_submission() {
     mirror_upload = true;
     mirror_synced.clear();
     writebacks.clear();
+    imports_dead_give_back();   // (before the valve: what it queues counts as given back there, evicted_going)
     imports_give_back();
     if (tex_capture_on()) publish_tex_spans(texture_frame_no());
     if (!mirror_on()) return;

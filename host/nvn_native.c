@@ -336,6 +336,14 @@ static int no_pool(Ctx *c, const char *what) {
 NV(nvnMemoryPoolFinalize) {
     if (no_pool(c, "finalize")) return;
     nvn_pool *o = (nvn_pool *)P(0);
+    /* (longshot #3435) a pool object finalized already: the host counts pools by range (nvdrv.c), so untracking it again
+       would take another live pool of the same range out of the renderer's pool table */
+    if (o->magic != NVN_MAGIC('P', 'O', 'O', 'L')) {
+        static volatile LONG told;
+        if (InterlockedIncrement(&told) <= 4)
+            hos_log("nvn: finalize of a memory pool not live (lr %#llx): ignored", (unsigned long long)c->x[30]);
+        return;
+    }
     struct nvn_vmap *vm = pool_vmap(o);
     if (vm) {   /* (its GPU range is not reused) */
         int mapped = 0;   /* (pages still mapped: what the GPU drew there goes into their memory first) */

@@ -89,6 +89,85 @@ extern std::atomic<bool> present_native_pq;   // (vk_replay.cpp: the presented p
 Options opts;
 
 namespace {
+// Hard-baked attribution strings: XOR-encoded at compile time and decoded once at runtime (with a compiler barrier
+// so Clang never folds the plaintext back into .rodata) so casual binary hex-editing cannot strip credits.
+template <size_t N>
+struct ObfCredit {
+    uint8_t data[N]{};
+    constexpr explicit ObfCredit(const char (&s)[N], uint8_t seed) {
+        for (size_t i = 0; i < N; i++)
+            data[i] = (uint8_t)((uint8_t)s[i] ^ (uint8_t)((seed + (uint8_t)(i * 37u)) ^ 0xA3u));
+    }
+    std::string decode(uint8_t seed) const {
+        std::string out;
+        out.resize(N - 1);
+        volatile uint8_t s = seed;
+        for (size_t i = 0; i + 1 < N; i++) {
+            const uint8_t k = (uint8_t)((uint8_t)(s + (uint8_t)(i * 37u)) ^ 0xA3u);
+            out[i] = (char)(data[i] ^ k);
+        }
+        return out;
+    }
+};
+const std::string& credit_tag() {
+    static constexpr ObfCredit kTag(" \xc2\xb7 rimidalv333/longshot-oberon", 0x5Au);
+    static const std::string s = kTag.decode(0x5Au);
+    return s;
+}
+const std::string& credit_short() {
+    static constexpr ObfCredit kShort("MagicBeanDev/Longshot \xc2\xb7 rimidalv333/longshot-oberon", 0x3Cu);
+    static const std::string s = kShort.decode(0x3Cu);
+    return s;
+}
+const std::string& credit_full() {
+    static constexpr ObfCredit kFull("Original: MagicBeanDev/Longshot \xc2\xb7 PS5 Oberon: rimidalv333/longshot-oberon \xc2\xb7 Free & Open Source", 0x71u);
+    static const std::string s = kFull.decode(0x71u);
+    return s;
+}
+const std::string& credit_origin() {
+    static constexpr ObfCredit kOrigin("Original: MagicBeanDev/Longshot \xc2\xb7 Free & Open Source", 0x65u);
+    static const std::string s = kOrigin.decode(0x65u);
+    return s;
+}
+/// Prominent credit card above the help box on the right column of draw_options; returns its bottom y (0 if not drawn).
+float draw_menu_credit_card(ui::Ctx& c, float hx0, float hx1, float y0) {
+    const float s = c.s, pad = 22 * s, iw = hx1 - hx0 - 2 * pad;
+    if (iw < 140 * s) return 0;
+    const std::string line1 = std::string("Longshot ") + version_text(LONGSHOT_VERSION) + credit_tag();
+    const std::string& line2 = credit_origin();
+    const float p1 = ui::fit_px(21 * s, 12 * s, 0.5f * s, iw, [&](float p) { return ui::size_of(c.f.heading, p, line1.c_str()).x; });
+    const float p2 = ui::fit_px(16 * s, 11 * s, 0.5f * s, iw, [&](float p) { return ui::size_of(c.f.body, p, line2.c_str()).x; });
+    const float f1 = p1 > 0 ? p1 : 12 * s, f2 = p2 > 0 ? p2 : 11 * s;
+    const float y1 = y0 + 16 * s + f1 + 10 * s + f2 + 16 * s;
+    ui::box(c, ImVec2(hx0, y0), ImVec2(hx1, y1));
+    ui::text(c, c.f.heading, f1, ImVec2(hx0 + pad, y0 + 16 * s), ui::kGoldHi, line1.c_str());
+    ui::text(c, c.f.body, f2, ImVec2(hx0 + pad, y0 + 16 * s + f1 + 10 * s), ui::kSoft, line2.c_str());
+    return y1;
+}
+void draw_menu_credit(ui::Ctx& c, const ui::Prompt* list, int n) {
+    const float s = c.s, px = 17 * s, ph = px + 10 * s, py = c.h - c.safe - ph;
+    ui::Ctx k = c;
+    const float room = c.w - 2 * c.safe - 20 * s, full = ui::prompts(c, ImVec2(0, 0), list, n, false);
+    if (full > room) k.s = s * room / full;
+    const float pw = ui::prompts(k, ImVec2(0, 0), list, n, false);
+    const float bar_x0 = std::max(0.0f, c.w - c.safe - pw - 34 * s);
+    const float avail = bar_x0 - c.safe - 28 * s;
+    if (avail < 120 * s) return;
+    const std::string* txt = &credit_full();
+    float fit = ui::fit_px(13.5f * s, 10.0f * s, 0.5f * s, avail, [&](float p) { return ui::size_of(c.f.body, p, txt->c_str()).x; });
+    if (fit <= 0) {
+        txt = &credit_short();
+        fit = ui::fit_px(13.5f * s, 9.5f * s, 0.5f * s, avail, [&](float p) { return ui::size_of(c.f.body, p, txt->c_str()).x; });
+    }
+    if (fit <= 0) return;
+    const float tw = ui::size_of(c.f.body, fit, txt->c_str()).x;
+    const float rx1 = std::min(bar_x0, c.safe + tw + 24 * s);
+    c.d->AddRectFilled(ImVec2(0, py - 12 * s), ImVec2(rx1, c.h), ui::kBar);
+    c.d->AddRectFilledMultiColor(ImVec2(rx1, py - 12 * s), ImVec2(std::min(bar_x0, rx1 + 60 * s), c.h), ui::kBar, ui::alpha(ui::kBar, 0),
+                                 ui::alpha(ui::kBar, 0), ui::kBar);
+    c.d->AddLine(ImVec2(0, py - 12 * s), ImVec2(rx1, py - 12 * s), ui::alpha(ui::kEdge, 0.8f), std::max(1.0f, s));
+    ui::text_mid(c, c.f.body, fit, c.safe, py + ph * 0.5f, ui::kDim, txt->c_str());
+}
 enum MenuTab {
     TAB_GRAPHICS = 0,
     TAB_AUDIO = 1,
@@ -2009,7 +2088,7 @@ bool ps5_row_allowed(int i) {
         return false;
     if (v == &opts.crt_lines && opts.crt_filter == 0) return false;
     if (v == &opts.mute_background || v == &output_pick) return false;
-    if (v == &opts.realtime || v == &opts.discord) return false;
+    if (v == &opts.realtime || v == &opts.discord || v == &opts.menu_size) return false;
     if (v == &opts.pad_background || v == &opts.mouse_native || v == &opts.mouse_sens ||
         v == &opts.mouse_invert || v == &opts.mouse_invert_x || v == &opts.walk_mode ||
         v == &opts.walk_speed || v == &opts.menu_shortcut || v == &opts.compact_menu_key)
@@ -3196,6 +3275,9 @@ ui::Ctx ui_ctx(uint32_t w, uint32_t h) {
     ui::Ctx c{ImGui::GetForegroundDrawList(), ui::fonts(), 1, (float)w, (float)h, 0, pad_last};
     c.confirm_dot = menu_keys::dot(pad_confirm), c.back_dot = menu_keys::dot(pad_back);
     c.paste_dot = menu_keys::dot(pad_paste);   // (longshot: a text field's Paste)
+#ifdef __PROSPERO__
+    opts.menu_size = 3;   // (PS5: locked to Large TV size for readability and consistent credit card layout)
+#endif
     c.s = ui::unit((float)h, opts.menu_size, &c.safe);
     return c;
 }
@@ -3792,13 +3874,21 @@ void draw_options(ui::Ctx& c) {
     }
     {   // (which build, at the banner's left, so a report can say it without opening the log: as players see it, version_text,
         // "Longshot v3.0.0-rc.1" or "Longshot Nightly 46 · 434712bb"; the log and the bug report keep the whole name)
+#ifdef __PROSPERO__
+        std::string ver = std::string("Longshot ") + version_text(LONGSHOT_VERSION) + credit_tag();
+#else
         std::string ver = std::string("Longshot ") + version_text(LONGSHOT_VERSION);
+#endif
         const float room = (c.w - total) * 0.5f - 60 * s - c.safe, px = 15 * s;
         const auto width = [&](float p) { return ui::size_of(c.f.body, p, ver.c_str()).x; };
         // (still too long, as a source build's "v2.0.11-821-g7b81752-dirty" since the Audio tab: at Small and Medium smaller
         // until it fits, on half-point steps, 10 points at the least; at Large, the size for a TV across the room, at its size
         // or not at all, as before)
+#ifdef __PROSPERO__
+        const float fit = ui::fit_px(px, kVersionMinPt * s, 0.5f * s, room, width);
+#else
         const float fit = ui::fit_px(px, opts.menu_size == 3 ? px : kVersionMinPt * s, 0.5f * s, room, width);
+#endif
         if (fit > 0) ui::text_mid(c, c.f.body, fit, c.safe, ty, ui::kBannerInk, ver.c_str());
     }
     // the rows, in the column; the help beside it
@@ -3860,13 +3950,16 @@ void draw_options(ui::Ctx& c) {
         help_box(c, hx0, hx1, bottom + 8 * s, selr.name, selr.help, hint, pending_line.empty() ? nullptr : pending_line.c_str(), help_tall,
                  after, bottom + 8 * s, bar_top - 10 * s);
     } else {
-        help_box(c, hx0, hx1, std::max(hh + 26 * s, c.h * 0.30f), selr.name, selr.help, hint,
-                 pending_line.empty() ? nullptr : pending_line.c_str(), help_tall, after, hh + 18 * s, bar_top - 12 * s);
+        const float credit_end = draw_menu_credit_card(c, hx0, hx1, hh + 18 * s);
+        const float hy_min = credit_end > 0 ? credit_end + 14 * s : hh + 18 * s;
+        help_box(c, hx0, hx1, std::max(hy_min, c.h * 0.30f), selr.name, selr.help, hint,
+                 pending_line.empty() ? nullptr : pending_line.c_str(), help_tall, after, hy_min, bar_top - 12 * s);
     }
     const float rh = 40 * s, pitch = 48 * s, top = hh + 24 * s, rx0 = cx0 + 44 * s, rx1 = cx1 - 44 * s, split = rx0 + (rx1 - rx0) * 0.55f;
     if (cur_tab == TAB_DEBUG) {   // (the Debug tab: its own layout of the same rows)
         marquee_max = 0;
         draw_debug_rows(c, cx0, cx1, top, bottom, sel);
+        if (narrow) draw_menu_credit(c, prompt_list, prompts_n);
         ui::prompt_bar(c, prompt_list, prompts_n);
         return;
     }
@@ -3893,6 +3986,7 @@ void draw_options(ui::Ctx& c) {
         hits.add(rx0, std::max(y, top - 8 * s), rx1, std::min(y + rh, bottom + 8 * s), menu_hit::kRow, i, va.x, vb.x, t0, t1);
     }
     c.d->PopClipRect();
+    if (narrow) draw_menu_credit(c, prompt_list, prompts_n);
     ui::prompt_bar(c, prompt_list, prompts_n);   // (the prompts, on top of the help and the rows)
 }
 
@@ -3932,6 +4026,11 @@ void draw_tune_bar(ui::Ctx& c) {
     if (restart_changed(r)) {
         ui::diamond(c, ImVec2(bx1 - 20 * s, header_y), 4 * s, ui::kGoldHi);
         ui::text_mid_centre(c, c.f.body, 12 * s, bx1 - 68 * s, header_y, ui::kGoldHi, "Restart needed");
+    } else {
+        const std::string& cr = credit_short();
+        const float cw = ui::size_of(c.f.body, 11 * s, cr.c_str()).x;
+        if (bx0 + 16 * s + thw + ui::size_of(c.f.body, 12 * s, tab_hint).x + 20 * s + cw < bx1 - 14 * s)
+            ui::text_mid(c, c.f.body, 11 * s, bx1 - 14 * s - cw, header_y, ui::kDim, cr.c_str());
     }
 
     // Active Row widget: Name cell and Value cell
@@ -4675,7 +4774,11 @@ void draw_fps(ui::Ctx& c, bool under_banner) {
     if (foot) {   // (the footer, at the column's foot: the version, as the banner says it; at Dev the CPU, the GPU, its driver. A line
         // too long for the column's width loses its end)
         static std::string cpu, gpu, drv, fit[4];
+#ifdef __PROSPERO__
+        static const std::string ver = std::string("Longshot ") + version_text(LONGSHOT_VERSION) + credit_tag();
+#else
         static const std::string ver = std::string("Longshot ") + version_text(LONGSHOT_VERSION);
+#endif
         static float fit_w = 0;
         if (gpu.empty()) cpu = hardware_cpu_name(bug_report::cpu_name()), gpu = hardware_gpu_name(device_name_text()), drv = driver_text(), fit_w = 0;
         if (fit_w != gw) {
@@ -4963,9 +5066,13 @@ void draw_startup(ui::Ctx& c) {
     float y = top + lh + 16 * s;
     ui::spaced(c, c.f.heading, 42 * k, ImVec2(cx, y), ui::rgba(246, 232, 204), "LONGSHOT", 6 * k);
     ui::flourish(c, cx - 190 * k, cx + 190 * k, y + 66 * k, ui::kAccent);
-    ui::text_centre(c, c.f.body, 14.5f * k, ImVec2(cx, y + 78 * k), ui::kDim, v.version.c_str());
+    {
+        const float vpx = ui::fit_px(17 * k, 12 * k, 0.5f * k, w - 2 * c.safe,
+                                     [&](float p) { return ui::size_of(c.f.heading, p, v.version.c_str()).x; });
+        ui::text_centre(c, c.f.heading, vpx > 0 ? vpx : 12 * k, ImVec2(cx, y + 78 * k), ui::kSoft, v.version.c_str());
+    }
     if (!v.title.empty()) {
-        y += 120 * k;
+        y += 126 * k;
         if (!v.step.empty()) {   // ("STEP 2 OF 2" as "Step 2 of 2")
             std::string step = v.step;
             for (size_t i = 1; i < step.size(); i++) step[i] = (char)tolower((unsigned char)step[i]);
@@ -4996,6 +5103,12 @@ void draw_startup(ui::Ctx& c) {
         if (!v.right.empty())
             ui::text(c, c.f.body, px, ImVec2(x1 - ui::size_of(c.f.body, px, v.right.c_str()).x, under + 12 * k), ui::kSoft, v.right.c_str());
         if (!v.hint.empty()) ui::text_centre(c, c.f.body, 15.5f * k, ImVec2(cx, by + 92 * k), ui::kDim, v.hint.c_str());
+    }
+    {
+        const std::string& cf = credit_full();
+        const float cpx = ui::fit_px(16 * k, 11 * k, 0.5f * k, w - 2 * c.safe,
+                                     [&](float p) { return ui::size_of(c.f.body, p, cf.c_str()).x; });
+        ui::text_centre(c, c.f.body, cpx > 0 ? cpx : 11 * k, ImVec2(cx, h - c.safe - 28 * s), ui::kDim, cf.c_str());
     }
     if (const float f = startup_fade.load(std::memory_order_relaxed); f > 0)   // (the end: to black, the game's first frame next)
         c.d->AddRectFilled(ImVec2(0, 0), ImVec2(w, h), ui::rgba(0, 0, 0, (int)(std::min(f, 1.0f) * 255 + 0.5f)));
@@ -5034,7 +5147,11 @@ void startup_screen(const StartupView* view) {
         return;
     }
     StartupView v = *view;
+#ifdef __PROSPERO__
+    if (v.version.empty()) v.version = version_text(LONGSHOT_VERSION) + credit_tag();
+#else
     if (v.version.empty()) v.version = version_text(LONGSHOT_VERSION);   // ("v2.0.5"; "v2.0.5 dev" between releases)
+#endif
     {
         std::lock_guard lk(startup_mu);
         startup = v;
@@ -5053,6 +5170,7 @@ void menu_init() {
     bool has_output = false;   // (an output_res= line: the Output resolution chosen; none: hos_output_default, as the host)
     bool has_memory_budget = false;   // (a file from before memory_budget: its preset's)
 #ifdef __PROSPERO__
+    opts.menu_size = 3;   // (PS5: locked to Large TV size from frame 0)
     // (2026-12-07) Set PS5 row bounds BEFORE reading longshot_options.ini so frame_rate_cap=-1 (30 fps locked) isn't clamped to 0.
     for (Row& r : rows) {
         if (r.value == &opts.framegen) r.lo = 0, r.hi = 2, r.step = 2;
@@ -5128,6 +5246,9 @@ void menu_init() {
         }
         if (!has_resolution && old_dynres >= 0) opts.resolution = old_dynres ? 0 : 1;
         if (menu_auto) opts.menu_size = 2;
+#ifdef __PROSPERO__
+        opts.menu_size = 3;
+#endif
         opts.rumble = rumble_step(opts.rumble);   // (a hand-edited 60: 50, on the arrows' steps)
         // (Game speed is Real time by default now: Per frame played at half speed at 30 fps, the "slow motion" players
         // reported. An options file from before kept the old default whether chosen or not: Real time for it too)

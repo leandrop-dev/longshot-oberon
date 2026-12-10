@@ -21,8 +21,16 @@ inline bool enabled(const char* env) { return !env || atoi(env) != 0; }
 /// The driver's count over 90% of what it allows: a run starts for less free space, and the next one sooner
 inline bool pressed(uint64_t used, uint64_t allowed) { return allowed && used > allowed / 10 * 9; }
 
-/// The free space in the textures' pool from which a run starts: RX_VK_COMPACT_MB (512), 192 MB while pressed. The cache grows
-/// into what a run gave back while the next one waits: under a 9.8 GB allowance the count reached 10.2 GB with 1.1-1.6 GB free
+/// The default free space in the textures' pool from which a compaction run starts: 384 MB on PS5 (avoids 90-pass
+/// compaction churn while 1.6+ GB direct RAM is free, 250.log; still drops to 192 MB when pressed and wakes immediately
+/// after large purges under PS5_COMPACT_PRESS), 128 MB on PC (#3259).
+#ifdef __PROSPERO__
+inline constexpr uint64_t default_min_free() { return 384ull << 20; }
+#else
+inline constexpr uint64_t default_min_free() { return 128ull << 20; }
+#endif
+
+/// The free space in the textures' pool from which a run starts: RX_VK_COMPACT_MB (default 128), capped at 192 MB while pressed.
 inline uint64_t run_from(uint64_t min_free, bool is_pressed) { return is_pressed ? std::min<uint64_t>(min_free, 192ull << 20) : min_free; }
 
 /// The blocks a pool starts with (#2438: each block made in play is a vkAllocateMemory on the replay thread, ~170 ms on AMD's

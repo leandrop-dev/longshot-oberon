@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Longshot Oberon: builds the PS5 title folder PPSA93339 from your own game file, on Linux or Ubuntu under WSL.
+# Longshot Oberon: builds the PS5 title folder PPSA93339 from your own game file, on Linux, Ubuntu under WSL, or macOS.
 #
 #   ./build.sh [your oot.nup] [--jobs N] [--out DIR] [--skip-hash-check]
 #
@@ -18,12 +18,15 @@
 # --out DIR          also copy the finished PPSA93339 folder into DIR
 # --skip-hash-check  on by default since 3.0.0 (see below); still taken, it changes nothing
 set -euo pipefail
+# (macOS) Which platform this is: the toolchain comes from Homebrew there, not from deps/, and a few tools differ
+is_macos=; [[ $(uname -s) == Darwin ]] && is_macos=1
+ncores() { if command -v nproc > /dev/null 2>&1; then nproc; else sysctl -n hw.ncpu; fi; }
 # (3.0.1, issue 13) sort and comm in one byte order whatever the system's locale: with en_US.UTF-8, link.sh's comm
 # found sort's output "not in sorted order" and the link stopped
 export LC_ALL=C
 
 TITLE_ID=PPSA93339
-VERSION=3.1.0
+VERSION=3.2.0
 # (the game's program as the build lifts it, decompressed: the same from any good dump of 1.1.1)
 EXEFS_SHA256="2591fb99008d0814f8056c3f36b36790048ed857ff0ae2bb3a4c1e37b960a4de  main
 94c154d83cbaca00d092958cc2b3a0494d7308fe49de8cb33ece7e9e67303ea7  main.npdm
@@ -73,9 +76,23 @@ run() {   # log-name command...: quiet while it works, the end of its log when i
 }
 
 step "this PC"
-[[ $(uname -s) == Linux && $(uname -m) == x86_64 ]] || die "this builds on x86-64 Linux (or Ubuntu under WSL) only"
-[[ -d $deps/llvm && -d $deps/python && -d $deps/ps5-payload-sdk && -d $deps/PS5_Vulkan ]] ||
-    die "deps/ is missing or incomplete: build from the release zip (longshot-oberon-*.zip), which carries it"
+[[ -n $is_macos || ( $(uname -s) == Linux && $(uname -m) == x86_64 ) ]] ||
+    die "this builds on x86-64 Linux (or Ubuntu under WSL), or on macOS: see 'Build on macOS' in the README"
+if [[ -n $is_macos ]]; then
+    # (the release zip's deps/llvm and deps/python are Linux binaries: on macOS those come from Homebrew)
+    [[ -d $deps/ps5-payload-sdk && -d $deps/PS5_Vulkan ]] ||
+        die "deps/ is missing or incomplete: build from the release zip (longshot-oberon-*.zip), which carries it"
+else
+    [[ -d $deps/llvm && -d $deps/python && -d $deps/ps5-payload-sdk && -d $deps/PS5_Vulkan ]] ||
+        die "deps/ is missing or incomplete: build from the release zip (longshot-oberon-*.zip), which carries it"
+fi
+# (macOS) sha256sum is GNU coreutils', not part of the system: Homebrew's coreutils names it gsha256sum. The function
+# keeps every call below as it is (--check and a here-string included)
+if [[ -n $is_macos ]] && ! command -v sha256sum > /dev/null 2>&1; then
+    command -v gsha256sum > /dev/null 2>&1 ||
+        die "sha256sum is needed on macOS: brew install coreutils (it brings gsha256sum)"
+    sha256sum() { gsha256sum "$@"; }
+fi
 for command in bash tar sha256sum awk sed sort comm find cp; do
     command -v "$command" > /dev/null || die "$command is needed (it is part of every Linux system's base tools)"
 done
@@ -84,33 +101,69 @@ case $root in
                   note "Linux home folder (cd ~) for a faster build." ;;
 esac
 # (a zip unpacked by another tool may lose the executable bits: given back here)
-find "$deps/llvm/bin" "$deps/python/bin" "$deps/ps5-payload-sdk/bin" "$deps/PS5_Vulkan/build/host" "$deps/PS5_Vulkan/tooling" \
-    "$deps/PS5_Vulkan/tools" "$root/ps5/tools" -type f -exec chmod +x {} + 2> /dev/null || true
-export PATH="$deps/llvm/bin:$deps/python/bin:$PATH"
-export PS5_CLANG="$deps/llvm/bin/clang" LLVM_CONFIG="$deps/llvm/bin/llvm-config"
+if [[ -n $is_macos ]]; then
+    find "$deps/ps5-payload-sdk/bin" "$deps/PS5_Vulkan/build/host" "$deps/PS5_Vulkan/tooling" \
+        "$deps/PS5_Vulkan/tools" "$root/ps5/tools" -type f -exec chmod +x {} + 2> /dev/null || true
+    # (macOS) llvm-ar, llvm-objcopy, llvm-profdata and ld.lld come from Homebrew's llvm and lld
+    llvm_bin=${PS5_LLVM_BIN:-$(brew --prefix llvm 2> /dev/null || true)/bin}
+    lld_bin=$(brew --prefix lld 2> /dev/null || true)/bin
+    [[ -x $llvm_bin/clang && -x $lld_bin/ld.lld ]] ||
+        die "macOS: Homebrew's LLVM and LLD are needed: brew install llvm lld (or set PS5_LLVM_BIN to their bin)"
+    export PATH="$llvm_bin:$lld_bin:$PATH"
+    # (macOS) Homebrew's clang does not look for the macOS SDK by itself: SDKROOT is what tells it where the system
+    # headers are (the payload SDK's -isysroot in prospero-clang18 is another one, for the console's target)
+    export SDKROOT="${SDKROOT:-$(xcrun --show-sdk-path 2> /dev/null || true)}"
+    export PS5_CLANG="${PS5_CLANG:-$llvm_bin/clang}" LLVM_CONFIG="${LLVM_CONFIG:-$llvm_bin/llvm-config}"
+else
+    find "$deps/llvm/bin" "$deps/python/bin" "$deps/ps5-payload-sdk/bin" "$deps/PS5_Vulkan/build/host" "$deps/PS5_Vulkan/tooling" \
+        "$deps/PS5_Vulkan/tools" "$root/ps5/tools" -type f -exec chmod +x {} + 2> /dev/null || true
+    export PATH="$deps/llvm/bin:$deps/python/bin:$PATH"
+    export PS5_CLANG="$deps/llvm/bin/clang" LLVM_CONFIG="$deps/llvm/bin/llvm-config"
+fi
 export PS5_PAYLOAD_SDK="$deps/ps5-payload-sdk" PS5_VULKAN="$deps/PS5_Vulkan" PS5_MIHAWKGEN="$deps/PS5_MihawkGen"
+# (macOS) PS5_Vulkan's ps5-native-tool in the release zip is a Linux binary: a Mach-O build of it is needed (PS5_Vulkan
+# on macOS, or the Longshot Plus Apple Silicon builder)
+if [[ -n $is_macos ]]; then
+    native_tool=${PS5_NATIVE_TOOL:-$deps/PS5_Vulkan/build/host/ps5-native-tool}
+    [[ -f $native_tool ]] ||
+        die "macOS: PS5_Vulkan's ps5-native-tool is missing: set PS5_NATIVE_TOOL to a Mach-O build of it"
+    file -b -- "$native_tool" | grep -q Mach-O ||
+        die "macOS: $native_tool is not a Mach-O build (the zip carries a Linux one): set PS5_NATIVE_TOOL to a Mach-O ps5-native-tool"
+fi
 export PS5_DEPS="$deps" LONGSHOT_VERSION="oberon-$VERSION"
 # (2026-11-27) The settings this release is built and tested with, as build.cmd sets them: the lifted code's floats as host
 # floats (nx2/fp_native.py) and the game's hot code built with the shipped profile. Set either one outside to change it; set it
 # empty (RX_FP_NATIVE= PS5_PGO=) for a build without it
 export RX_FP_NATIVE="${RX_FP_NATIVE-1}" PS5_PGO="${PS5_PGO-$root/ps5/profiles/vk.profdata}"
 unset PYTHONPATH PYTHONHOME
-python="$deps/python/bin/python3"
-"$python" -c 'import capstone, unicorn, numpy, zstandard, lz4' 2> /dev/null || die "the bundled Python in deps/python does not run"
-"$PS5_CLANG" --version > /dev/null 2>&1 || die "the bundled clang in deps/llvm does not run"
+if [[ -n $is_macos ]]; then
+    python=${PS5_PYTHON:-python3}
+    command -v "$python" > /dev/null 2>&1 || die "macOS: python3 is needed: brew install python@3.12"
+    "$python" -c 'import capstone, unicorn, numpy, zstandard, lz4' 2> /dev/null ||
+        die "macOS: $python lacks the build's packages: $python -m pip install -r requirements.txt"
+else
+    python="$deps/python/bin/python3"
+    "$python" -c 'import capstone, unicorn, numpy, zstandard, lz4' 2> /dev/null || die "the bundled Python in deps/python does not run"
+fi
+"$PS5_CLANG" --version > /dev/null 2>&1 || die "clang does not run: $PS5_CLANG"
 ulimit -s unlimited 2> /dev/null || ulimit -s 1048576 2> /dev/null || note "warning: the stack size could not be raised (ulimit -s)"
-mem_gb=$(awk '/MemTotal/ { printf "%d", $2 / 1048576 }' /proc/meminfo)
+if [[ -r /proc/meminfo ]]; then
+    mem_gb=$(awk '/MemTotal/ { printf "%d", $2 / 1048576 }' /proc/meminfo)
+else
+    mem_gb=$(( $(sysctl -n hw.memsize) / 1073741824 ))
+fi
 if [[ -z $jobs ]]; then
     jobs=$(( mem_gb / 6 ))
-    (( jobs <= $(nproc) )) || jobs=$(nproc)
+    (( jobs <= $(ncores) )) || jobs=$(ncores)
     (( jobs >= 1 )) || jobs=1
 fi
-note "ok: $(nproc) cores, $mem_gb GB of memory, $jobs files at once (--jobs)"
+note "ok: $(ncores) cores, $mem_gb GB of memory, $jobs files at once (--jobs)"
 (( mem_gb >= 8 )) || note "warning: under 8 GB of memory; under WSL, raise it in %UserProfile%\\.wslconfig (memory=12GB)"
 
 step "your game file"
 check="$root/work/.nup-checked"
-mark="$(stat -c '%s %Y' -- "$game") $game"
+# (macOS) stat's Linux spelling is -c; the system one is BSD stat, whose is -f
+if [[ -n $is_macos ]]; then mark="$(stat -f '%z %m' -- "$game") $game"; else mark="$(stat -c '%s %Y' -- "$game") $game"; fi
 if [[ -n $skip_hash ]]; then
     note "not checked: this build runs with --skip-hash-check by default (3.0.0). If the game crashes or shows wrong"
     note "pictures, check your dump first."
@@ -151,7 +204,8 @@ else
     mkdir -p "$root/work/lift/image"
     OOT_WORK="$root/work/lift" A64_HOT_FUNCS="$root/ps5/profiles/hot_funcs_longshot_v3.txt" A64_HOT_CHUNK=1 \
         run game-lift "$python" -I -u -X utf8 nx2/lift.py --standalone --write --exefs "$root/work/game/exefs" --work "$root/work/lift"
-    if [[ -n ${OOT_LIFT_FAST:-} && ${OOT_LIFT_FAST,,} != @(0|false|off|no) ]]; then   # (LF1: every patch made again, nx2/lift_guard.py)
+    lift_fast_lc=$(printf '%s' "${OOT_LIFT_FAST:-}" | tr '[:upper:]' '[:lower:]')
+    if [[ -n ${OOT_LIFT_FAST:-} && $lift_fast_lc != 0 && $lift_fast_lc != false && $lift_fast_lc != off && $lift_fast_lc != no ]]; then   # (LF1: every patch made again, nx2/lift_guard.py)
         "$python" -I nx2/lift_guard.py "$logs/game-lift.log" || die "the lift with OOT_LIFT_FAST lost a game patch (above): build with OOT_LIFT_FAST=0"
     fi
     run game-split-hot "$python" -I nx2/split_hot.py work/lift/sa/gen

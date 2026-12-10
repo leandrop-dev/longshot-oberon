@@ -44,7 +44,7 @@ RDNA2-class GPU driven through RADV, Mesa's Vulkan driver, built for the console
 The game's ARM64 code is translated to C ahead of time and compiled for the console's Zen 2 CPU. The game's NVN graphics
 calls are recorded and replayed through Vulkan, and its shaders are translated to SPIR-V. Nothing is emulated at run time.
 
-**The builder.** This repository holds no game files. Its release zip (`longshot-oberon-3.1.0.zip`) carries the source
+**The builder.** This repository holds no game files. Its release zip (`longshot-oberon-3.2.0.zip`) carries the source
 and every tool the build needs, prebuilt for Linux and for Windows: the compiler, Python, the PS5 payload SDK, the graphics
 driver, FFmpeg and the rest. Put your own game file in the unzipped `longshot_oberon` folder and run the builder for your
 system, `bash build.sh` on Linux or WSL, or double-click `build.cmd` on Windows. Both make the same `eboot.bin` from the
@@ -77,6 +77,11 @@ What was taken from Longshot, release by release and PR by PR, is in the [Credit
 ---
 
 ## Status and performance
+
+> [!NOTE]
+> **3.2.0: the ending and the Lon Lon Ranch cutscene fixed, a faster start, Longshot 4.1 memory and texture ports, and a macOS builder.**
+> The final cutscene reaches "The End" again, Epona's cutscene at Lon Lon Ranch keeps its grass, and a start with the shaders already prepared leaves "Loading pipelines" in about half the time, with a bar that moves.
+> Updating from 3.1.0 keeps your shader cache: only the ~2,300 mesh-fallback (grass) shaders are translated again, once, while you play.
 
 > [!NOTE]
 > **3.1.0: async compute frame generation, live in-game settings menu (`Touchpad + Options`), DualSense gyro & mic, and 5.1 surround.**
@@ -125,6 +130,12 @@ Median 1,631 draws a frame in those runs. Routes differ between runs and version
 - **The first start or two after the shader preparation can show a black title screen.** Press a button and the title
   menu should come up; if not, close the title and start it again (it can take two or three tries). It doesn't happen
   again once the cache has been read. Nothing needs to be deleted or rebuilt. The builder prints this at the end too.
+- **Updating from 3.1.0: short hitches in the first grassy areas, once.** The shader cache is kept, but the ~2,300
+  mesh-fallback (grass) shaders are translated again the first time they are seen, so the first grassy areas (Kokiri
+  Forest, Hyrule Field, Lon Lon Ranch) can stall briefly on that first visit. `cache/longshot_programs.bin` also grows by
+  about 1.2 GB (the old copies stay unused in it until the next full cache reset). A fresh install has none of this.
+- **The macOS builder (3.2.0) is a community contribution** and has not been tested by me; Linux/WSL and Windows remain
+  the tested builders.
 - **Frame generation needs AMD FSR 3.1 as the upscaler.** With the game's own upscaler or Off, frame generation gets
   only the camera's motion, not the characters': Link and NPCs ghost on the made frames. Keep the Upscaler row on
   **AMD FSR 3.1** (the shipped `longshot_options.ini` has it) while frame generation is on.
@@ -169,15 +180,15 @@ Median 1,631 draws a frame in those runs. Routes differ between runs and version
 
 ### Build the title
 
-1. Download the release zip (`longshot-oberon-3.1.0.zip`) from the [Releases](../../releases) page. On plain Windows,
+1. Download the release zip (`longshot-oberon-3.2.0.zip`) from the [Releases](../../releases) page. On plain Windows,
    skip to [Build on Windows](#build-on-windows-no-wsl).
 2. Unzip it **inside Linux or WSL** (your Linux home folder, not a Windows drive: it builds several times faster there).
    On WSL, open *Ubuntu* and run:
    ```bash
    cd ~
-   cp /mnt/c/Users/<you>/Downloads/longshot-oberon-3.1.0.zip .
+   cp /mnt/c/Users/<you>/Downloads/longshot-oberon-3.2.0.zip .
    sudo apt install -y unzip    # if unzip is missing
-   unzip longshot-oberon-3.1.0.zip
+   unzip longshot-oberon-3.2.0.zip
    cd longshot_oberon
    ```
 3. Build, giving it your game file (a Windows path is under `/mnt/<drive>/`):
@@ -204,6 +215,33 @@ first time. The title folder is `longshot_oberon\dist\PPSA93339`; the window and
 `eboot.bin`'s sha256. Options (`--jobs 3`, `--out DIR`) go in a one-line `build_args.txt` beside `build.cmd`, or after
 the game file on a command line (`build.cmd D:\Games\oot.nup --jobs 3`). An interrupted build continues where it stopped
 when you run it again. From the same zip and game file, `build.cmd` and `build.sh` make the same `eboot.bin`.
+
+### Build on macOS
+
+The same release zip builds on Apple Silicon macOS, with Homebrew's toolchain in place of `deps/`'s Linux binaries. The
+PS5 payload SDK, PS5_Vulkan, FFmpeg and zstd still come from the zip; `deps/llvm` and `deps/python` are not used.
+
+```bash
+brew install llvm lld coreutils python@3.12
+python3 -m pip install -r requirements.txt      # capstone, unicorn, numpy, zstandard, lz4, and the prompt tools
+```
+
+PS5_Vulkan's `ps5-native-tool` is the one helper the zip carries only as a Linux binary. Put a Mach-O build of it at
+`deps/PS5_Vulkan/build/host/ps5-native-tool` (a macOS build of [PS5_Vulkan](https://github.com/mihawk-99/PS5_Vulkan)
+makes one) or name it with `PS5_NATIVE_TOOL`; `build.sh` stops with a message when the one it finds is not a Mach-O
+binary. `zbic.so` and `liba64emit.so` need nothing: they are built from source on first use, whenever the library in the
+tree cannot be loaded on this machine (`nx2/zbic.py`, `third_party/a64-kit/lift/build_emit.py`).
+
+Then, as on Linux:
+
+```bash
+bash build.sh /path/to/oot.nup
+```
+
+`build.sh` finds Homebrew's `clang`, `llvm-ar`, `llvm-objcopy`, `llvm-profdata` and `lld` itself, sets `SDKROOT`
+from `xcrun` so that clang finds the macOS SDK, and takes
+`PS5_CLANG`, `PS5_LLVM_BIN` or `PS5_PYTHON` when set. It also uses `gsha256sum` (coreutils) in place of `sha256sum`,
+`sysctl` for the cores and the memory, and BSD `stat`. The result is the same `dist/PPSA93339` the other two build.
 
 ### Put it on the console
 
@@ -401,6 +439,15 @@ Built for this port, for the base PS5. Each has a switch to turn it off. They ar
 - **Texture eviction that follows free memory** (2.0, `RX_VK_EVICT_SLIDE`): how long unused textures are kept slides with
   free memory, capped at 64 textures / 64 MB a pass, which halved the long frames of a 180° turn.
 - **Kept-ready pipelines let go under pressure** (2.0, `RX_VK_KEPT_READY_PRESSURE_MB`) and rebuilt on a worker later.
+- **More texture room on the base console** (3.2.0, Longshot Oberon in-house, measured over logged PS5 runs). Textures may be
+  up to 1536 texels (`RX_VK_TEX_MAX_DIM=1536`, full-size 1365×1365 terrain arrays), the texture budget is 1536 MB
+  (`RX_VK_VRAM_MB`) inside a 3072 MB render pool (`HOS_PS5_RENDER_MB`), compaction starts at 384 MB
+  (`RX_VK_COMPACT_MB`), cold store aims for 1024 MB free (`HOS_PS5_SWAP_WANT_MB`, so nearby textures stay in memory
+  during turns) and kept-ready pipelines are let go only under 960 MB (`RX_VK_KEPT_READY_PRESSURE_MB`).
+- **Longshot 4.1 memory and texture work** (3.2.0, ported from Longshot v4.1.0 / nightly-1356, as also carried by
+  ProjectReLink v0.7.9.5): SIEVE texture eviction (#2810, `RX_VK_EVICT_SIEVE`), a disk cache of ASTC alpha kinds and
+  shared ASTC hashing (#3259, `cache/longshot_astc_kinds.bin`), dead GPU-import reclamation (#3438, `RX_VK_DEAD_IMPORTS`),
+  overlapping memory-pool lookup and tracking (#3435) and merged readback refreshes (#3494).
 - **Built-in defaults** (2.0). The tested memory and performance values are set in the title itself, after
   `longshot_env.txt` is read and never over a line in it.
 
@@ -438,6 +485,13 @@ Built for this port, for the base PS5. Each has a switch to turn it off. They ar
   across start-menu exits so world geometry never briefly unloads.
 - **Refreshed console PGO profile** (3.1.0, `ps5/profiles/vk.profdata`, Longshot Oberon in-house). Re-recorded on a base
   PS5 for 3.1.0; updated profile-generation steps are in [PGO_AND_THINLTO.md](PGO_AND_THINLTO.md).
+- **Lon Lon Ranch grass kept** (3.2.0, `LL1`, Longshot Oberon in-house). The mesh fallback's record buffer is 96 MB
+  instead of 64: dense grass filled it in the colour pass, so blades drawn in depth were dropped in colour and showed
+  the sky (white clumps in Epona's cutscene). Only the fallback programs are translated again; the rest of a prepared
+  cache stays (`ps5/shader_stamp_pin.txt`).
+- **Characters wait for their pipeline** (3.2.0, `RX_VK_CHAR_PIPE_SKIP=0`, Longshot Oberon in-house): a skinned draw is
+  no longer skipped while its shader compiles, which flashed Link white/cyan on entering water. Plus a missing compute
+  barrier in the mesh-fallback indirect conversion.
 
 ### CPU: the replay and the game's threads
 
@@ -458,6 +512,11 @@ Built for this port, for the base PS5. Each has a switch to turn it off. They ar
   instead of followed, which ended a crash on entering busy areas without slowing the game's threads.
 - **Locked 30, paced like a console** (`HOS_PERF_30`). The game steps exactly 1/30 s each frame, and the PS5's
   video output shows each frame for two vblanks through PS5_Mesa's flip-rate call. Movies keep their own rate.
+- **Leaner replay** (3.2.0, ported from Longshot v4.1.0 / nightly-1356): lean descriptor pushes and bulk push-constant
+  stores (#3048, #3328), a fast texture B-tree lookup (#3001), occlusion reports listed at submit time (#3493) and
+  retired render targets cleaned up by the recorder (#3328).
+- **Adult Lost Woods sound crash** (3.2.0, Longshot #3474, `HOS_SOUND_QUEUE_LOCK`): the game's sound-stop queue is
+  locked, so bursts of stopped sounds no longer corrupt its free list.
 - **Quiet log** (`HOS_KLOG=0`): only errors and crash lines go out.
 - **Game-file dump for data research** (`HOS_FS_DUMP`). It made the shadow and saturation mods possible.
 
@@ -478,6 +537,12 @@ Built for this port, for the base PS5. Each has a switch to turn it off. They ar
   [@mihawk-99](https://github.com/mihawk-99)'s `PS5_RetroArch` method). `hos_sdl_mic_*` on `sceAudioIn` (player 1's port,
   background capture thread, mute and silence states honoured, toggled from Audio → Microphone). Your voice never leaves
   the console.
+- **Cutscenes follow their movie** (3.2.0, `MS1`, `HOS_MOVIE_SYNC`, Longshot Oberon in-house; reported by
+  [@thisisdeta](https://github.com/thisisdeta), #24). When the AV1 decoder drops pictures to keep up, the cutscene's frame
+  count now follows the picture on screen and reaches the movie's last frame, so the ending goes on to "The End" and the
+  Ganondorf cutscene stays in step. `HOS_MOVIE_SYNC=0` turns it off.
+- **Gyro aiming, Longshot's decomposition** (3.2.0, Longshot #2558): heading and tilt are taken apart and filtered
+  (`HOS_MOTION_TAU`), so aiming no longer drifts diagonal.
 - **Black props fixed.** The shader translator's guest page table now starts at the PS5 heap's address (16 GB), so the
   black boxes and props and the missing grass are gone.
 
@@ -494,6 +559,11 @@ Built for this port, for the base PS5. Each has a switch to turn it off. They ar
 - **`build.cmd`, the Windows builder** (2.0): the same steps in Python (`ps5/win_build.py`, `ps5/tools/link.py`) with the
   Windows tools in `deps/windows/`. Builds are reproducible: source paths are relative to the tree, `__FILE__` is mapped,
   so Windows and Linux builds from the same zip make a byte-identical `eboot.bin` (checked, every one of the 502 objects).
+- **A faster start with the shaders ready** (3.2.0, by [@feliperugai](https://github.com/feliperugai), #26). The
+  pipeline notes are read with positioned reads instead of ~117,000 seeks, and the bar moves on these starts:
+  "Loading pipelines" 24 s at 0% → 12.7 s.
+- **macOS builder** (3.2.0, by [@yimengfan](https://github.com/yimengfan), #28; untested by me). `build.sh` runs on
+  Apple Silicon macOS with Homebrew's LLVM/LLD; see [Build on macOS](#build-on-macos).
 - **The game file found for you** (2.0): the `.nup` beside `build.sh` / `build.cmd` when none is named, and on the
   console `oot.nup` in the title folder itself, besides PS5_Lichii's folders and `HOS_PS5_NUP`.
 
@@ -517,6 +587,8 @@ Each change was TESTED AND FIXED on its own, with a backup and an off switch, an
 | White world frames | Single white frames, worst in the market | An experimental second read of the game's render conditions | That experiment switched off for good |
 | Temple of Time light rays flashing | The rays flickered | An exposure-meter reading that came back zero reused a stale result | That hold switched off |
 | GPU hang on lit draws | Freeze, then the title killed: the Kakariko gate route and the night market's pine tree | RADV's NGG geometry path on GC 10.1.3 | NGG off. Ruled out on the way, one run each: resolution, the breakable crates, cold store, VRAM compaction, texture eviction, the light-list loop, memory, occlusion queries, draw state, vertex data, any single program, shader loops, primitive binning |
+| The game stops before "The End" (3.2.0) | After the credits, adult Link alone in an empty scene; the Ganondorf cutscene out of step (#24, @thisisdeta) | The movie decoder dropped 102 of the last movie's 7,343 pictures to keep up, the cutscene's 7,343-frame timeline never caught up and never reached its last frame | The cutscene's frame count follows the picture shown (`MS1`) |
+| White grass in Epona's cutscene at Lon Lon Ranch (3.2.0) | White/cyan clumps where grass should be | The mesh fallback's 64 MB record buffer filled in the colour pass of dense grass: blades written to depth were dropped in colour and the sky showed through | 96 MB buffer, only the fallback shaders translated again (`LL1`). Ruled out first: depth bias, LOD, foliage, mods, culling and barrier switches |
 | A wall lighting up as you approach | One building lit far too bright | The lit shaders' local-light list held up to ~24,000 lights a cell | First held by `RX_VK_LIGHT_CAP`, which made water flash in long sessions; no longer seen with the later fixes, the cap off (`0`) |
 | Camera-turn hitches | 30–100 ms frames when turning | Hundreds of textures uploaded in one frame | Layer-batched uploads, ASTC read in place (2.6 GB not copied a session), the upload budget, the ASTC decoder with LDS scratch |
 | Unpause hitch | A stall after the inventory | Textures evicted as "unused" during the pause | Pause frames don't age textures |
@@ -542,7 +614,7 @@ The [release zip](#build-the-title) is this repository plus `deps/`. To build fr
 git clone https://github.com/rimidalv333/longshot-oberon.git
 cd longshot-oberon
 # take deps/ from the release zip of the same version (it holds the Linux and the Windows tools):
-unzip -q ../longshot-oberon-3.1.0.zip 'longshot_oberon/deps/*' -d /tmp/lo && mv /tmp/lo/longshot_oberon/deps .
+unzip -q ../longshot-oberon-3.2.0.zip 'longshot_oberon/deps/*' -d /tmp/lo && mv /tmp/lo/longshot_oberon/deps .
 bash build.sh /path/to/oot.nup    # or, on Windows, build.cmd
 ```
 
@@ -598,17 +670,19 @@ Then copy `longshot_shaders.bin`, `prompts/` and the contents of `title/` into `
 
 | Project | By | What was taken and how it was used |
 |---|---|---|
-| [Longshot](https://git.magicbean.dev/MagicBeanDev/Longshot) | MagicBeanDev and contributors | The base: renderer, runtime and lifter, merged at v3.0.0-rc.4 (`53f96d78`). Ported by hand since, through rc.6–rc.8, v3.0.0, v3.1, v3.2.0 and the nightlies up to nightly-805: #341, #391, #446, #472, #637, #903, #910, #923, #924, #936, #943, #952, #977, #1031, #1091, #1150, #1158, #1162, #1167, #1188, #1209, #1220, #1222, #1235, #1241–#1244, #1248, #1250, #1251, #1255, #1256, #1346, #1402, #1418, #1422, #1462, #1478, #1484, #1553, #1555, #1564, #1594, #1603, #1617, #1632, #1635, #1662, #1663, #1683, #1763, #1781, #1814, #1828, #1844, #1866, #1870, #2015, #2194, #2258, #2343, #2366; in 2.0: the exact ASTC decoder (#2314), the heap retry handing a full model heap's build to its parent (#2452), the static shadow map at reduced size (#1367, 75% on the PS5), command recordings handed over instead of copied (#1780), replay progress from the last timeline read (#1994), the background-bank throttle (#1642, included, off by default), and BC1 for finer opaque ASTC after #521's approach. Also its hot-function list, its button-prompt generator, and its Steam Deck findings (late readbacks, #238) |
+| [Longshot](https://git.magicbean.dev/MagicBeanDev/Longshot) | MagicBeanDev and contributors | The base: renderer, runtime and lifter, merged at v3.0.0-rc.4 (`53f96d78`). Ported by hand since, through rc.6–rc.8, v3.0.0, v3.1, v3.2.0 and the nightlies up to nightly-805: #341, #391, #446, #472, #637, #903, #910, #923, #924, #936, #943, #952, #977, #1031, #1091, #1150, #1158, #1162, #1167, #1188, #1209, #1220, #1222, #1235, #1241–#1244, #1248, #1250, #1251, #1255, #1256, #1346, #1402, #1418, #1422, #1462, #1478, #1484, #1553, #1555, #1564, #1594, #1603, #1617, #1632, #1635, #1662, #1663, #1683, #1763, #1781, #1814, #1828, #1844, #1866, #1870, #2015, #2194, #2258, #2343, #2366; in 2.0: the exact ASTC decoder (#2314), the heap retry handing a full model heap's build to its parent (#2452), the static shadow map at reduced size (#1367, 75% on the PS5), command recordings handed over instead of copied (#1780), replay progress from the last timeline read (#1994), the background-bank throttle (#1642, included, off by default), and BC1 for finer opaque ASTC after #521's approach; in 3.2.0, from v4.1.0 / nightly-1356: #2558, #2810, #3001, #3048, #3259, #3328, #3435, #3438, #3474, #3493, #3494. Also its hot-function list, its button-prompt generator, and its Steam Deck findings (late readbacks, #238) |
 | [Hookshot](https://git.notrexed.dev/Hookshot/Hookshot) | NotRexed and contributors | Longshot's own upstream; the a64-kit lifter and runtime (TOTKPort). The OptimizeChangeBank heap retry (`55d68e8cd6`, `65c1998222`) |
 | [PS5_Hookshot](https://github.com/mihawk-99/PS5_Hookshot) | Mihawk-99 | The starting point: the first PS5 Hookshot release (`ps5-v0.1.0-beta.2`) and its PS5 build and link |
 | [PS5_Longshot](https://github.com/heydemoura/PS5_Longshot) | heydemoura and contributors; mutex index idea by iaminto (ProsperoHookshot) | Mutex index lookup (PR #75, `HOS_MUTEX_IX` in `host/nn_os_sync.c`, after iaminto's ProsperoHookshot `3ed454af`) |
 | [PS5_Grapnel](https://github.com/morpheus302/PS5_Grapnel/tree/v0.2.1) | [@morpheus302](https://github.com/morpheus302); mic `sceAudioIn` method by [@mihawk-99](https://github.com/mihawk-99) (`PS5_RetroArch`) | DualSense gyro motion controls (`hos_sdl_pad_has_sensor`, `hos_sdl_pad_sensor_enable`, `hos_sdl_pad_sensor` via `scePadSetMotionSensorState`, `host/posix/hos_sdl_ps5.c`) and DualSense microphone (`hos_sdl_mic_*` via `sceAudioIn`, `host/posix/ps5_mic.h`) |
+| macOS builder | [@yimengfan](https://github.com/yimengfan) | `build.sh` on Apple Silicon macOS: Homebrew LLVM/LLD, BSD tools, per-platform helper rebuilds (#28) |
+| Start-up loading | [@feliperugai](https://github.com/feliperugai) | Positioned reads of the pipeline notes and a moving bar on starts with the shaders ready (#26) |
 | 5.1 surround audio (PS5) | [@mtp-24](https://github.com/mtp-24) | Native 5.1 surround sound on PS5 (`sceAudioOut` 8-channel port with stereo fold-down fallback) |
 | [PS5_Vulkan](https://github.com/mihawk-99/PS5_Vulkan) | Mihawk-99, BlackBearReloaded | The Vulkan bring-up on the PS5: the RADV link recipe, the clang wrapper, the title converter, `libc.prx` |
 | [PS5_Mesa](https://github.com/mihawk-99/PS5_Mesa) | Mihawk-99, on Mesa | RADV, Mesa's Vulkan driver, built for the console (`0f86253`) |
 | [PS5_MihawkGen](https://github.com/mihawk-99/PS5_MihawkGen) | Mihawk-99 | Frame generation, compiled in with its trained network |
 | [PS5 payload SDK](https://github.com/ps5-payload-dev/sdk) | John Törnblom; fork by Aleksei Kulaev | The platform layer the title is compiled and linked with |
-| [ProjectReLink](https://github.com/pixl27/ProjectReLink) | pixl27 | Water-volume draws (`3af2a28`), pipelines by program (`e894874`), sync table (`b63c02a`), memory freed off the render thread (`4decf67`), retired pools (`d2c3497`), shared fallback buffers (`da8b11b`), native floating point in the lifter (`0a05c24`), upscaler sharpening before the HUD (0.7.9.3), the neighbouring-area rule (0.7.9.4), the parallel-snapshot idea (#102) |
+| [ProjectReLink](https://github.com/pixl27/ProjectReLink) | pixl27 | Water-volume draws (`3af2a28`), pipelines by program (`e894874`), sync table (`b63c02a`), memory freed off the render thread (`4decf67`), retired pools (`d2c3497`), shared fallback buffers (`da8b11b`), native floating point in the lifter (`0a05c24`), upscaler sharpening before the HUD (0.7.9.3), the neighbouring-area rule (0.7.9.4), the parallel-snapshot idea (#102); 0.7.9.5 as the reference for the Longshot 4.1 ports in 3.2.0 |
 | [HeyListen](https://github.com/Sacrappy/HeyListen) | Sacrappy | Texel copies without the virtual core (0.4.1), the exposure-meter fix (`33873659`, from Hookshot `53eb0441` by pixl27), kept descriptor pools (`6ed31109`) |
 | [Rekarina](https://git.rekarina.dev/rekarina/rekarina) | Rekarina | Ideas only: reading the light-injection uniforms in place, early light results |
 | [totk-pc-recomp](https://github.com/valentderah/totk-pc-recomp) | valentderah | Through Hookshot: the virtual cores' design and the host zstd decoder |

@@ -1,0 +1,6 @@
+# (2026-12-10, LL1) The translator below differs from the one the console's caches were prepared with only in
+# emit_spirv.h's MESH_FALLBACK_RECORD_WORDS (64 -> 96 MB, the Lon Lon grass): only the mesh fallback's programs are
+# translated with it, and vk_progcache.cpp drops just those (longshot_fallback_records.txt). Any other change to the
+# stamped files makes the stamp Longshot's again (ps5/build.py).
+translator 163f4f784bb85433
+stamp 2ad58d0865030a27

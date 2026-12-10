@@ -20,6 +20,7 @@
 
 #include "vk_api.h"
 #include "vk_draw.h"
+#include "vk_texture.h"
 #include "vk_framegen.h"
 #include "vk_internal.h"
 #include "presenter_queue.h"
@@ -41,6 +42,7 @@ static_assert(mkwvk::kQueueGraphics == VK_QUEUE_GRAPHICS_BIT && mkwvk::kQueueCom
 #endif
 #include "vk_progcache.h"
 #ifdef __PROSPERO__
+#include <sys/stat.h>
 extern "C" void hos_ps5_exit(int code);                // (host/ps5/win32_ps5.c: the title leaves through the shell)
 extern "C" void (*hos_ps5_before_exit)(void);          // (host/ps5/win32_ps5.c: the memory guard calls it before it does)
 #endif
@@ -86,6 +88,7 @@ void load_device(VkDevice device) {
 } // namespace vkx
 
 namespace mkwvk {
+bool precompile_loading();   // (longshot: vk_draw.cpp)
 
 bool predicted_complete();   // vk_draw.cpp: completion of explicit All preparation, including zero keys
 
@@ -1335,7 +1338,7 @@ void prepare_with_screen() {
             const double whole = bar.fraction();
             eta.note(secs, (size_t)(bar.units_done() * 100), (size_t)(bar.units_total() * 100));
             const double left = eta.left();
-            if (secs >= next_log && total) {
+            if (secs >= next_log && total && !precompile_loading()) {   // (its thousandths are no count of pipelines)
                 logf("vk: start-up: %s %zu of %zu, %.0f%% of all%s%s", stage == 2 ? "pipelines" : stage ? "predicted pipelines" : "shaders", done,
                      total, whole * 100, left >= 0 ? ", " : "", left_text(left).c_str());
                 next_log = secs + 10;
@@ -1353,6 +1356,7 @@ void prepare_with_screen() {
             st.prepared = prepared, st.finished = finished, st.stopping = prepare_stopped();
             st.saving = prepare_saving();
             st.whole = whole;
+            if (precompile_loading()) st.total = 0;   // (longshot: thousandths, not pipelines: the bar and its percentage alone)
             const StartupView view = startup_view(st);
             startup_screen(&view);
             uint32_t w, h;
@@ -1405,9 +1409,101 @@ void prepare_with_screen() {
     prep_running.store(false);
     logf("vk: start-up: the shaders took %.1f s", std::chrono::duration<double>(clock::now() - t0).count());
 }
+#ifdef __PROSPERO__
+namespace {
+// Compile-time XOR-obfuscated strings for PS5 FPKG/repack detection (decoded once on demand with a volatile seed
+// so Clang does not emit plaintext literals into .rodata).
+template <size_t N>
+struct ObfGuard {
+    uint8_t data[N]{};
+    constexpr explicit ObfGuard(const char (&s)[N], uint8_t seed) {
+        for (size_t i = 0; i < N; i++)
+            data[i] = (uint8_t)((uint8_t)s[i] ^ (uint8_t)((seed + (uint8_t)(i * 41u)) ^ 0x6Du));
+    }
+    std::string decode(uint8_t seed) const {
+        std::string out;
+        out.resize(N - 1);
+        volatile uint8_t s = seed;
+        for (size_t i = 0; i + 1 < N; i++) {
+            const uint8_t k = (uint8_t)((uint8_t)(s + (uint8_t)(i * 41u)) ^ 0x6Du);
+            out[i] = (char)(data[i] ^ k);
+        }
+        return out;
+    }
+};
+#define PS5_GUARD_STR(seed, lit) ([]() { static constexpr ObfGuard kS(lit, seed); return kS.decode(seed); }())
+
+// Detect unauthorized PS5 FIH .pkg (FPKG) repackaging while keeping legitimate unpacked homebrew folders
+// (on internal, M.2, external SSD, or USB, including oot.nup inside /app0) unaffected:
+//   bit 0 (0x1): /app0/sce_sys/keystone present (injected by PS5 FIH PKG builders; absent in unpacked title dirs)
+//   bit 2 (0x4): sce_sys/param.json mutated by a PKG builder (attributePub, standard DRM, or rewritten sdkVersion)
+//   bit 3 (0x8): sce_sys/param.json titleName stripped/changed away from "Longshot Oberon"
+uint32_t ps5_fpkg_guard_mask() {
+    uint32_t mask = 0;
+    struct stat st{};
+    if (stat(PS5_GUARD_STR(0x11u, "/app0/sce_sys/keystone").c_str(), &st) == 0) mask |= 0x1u;
+    FILE* f = fopen(PS5_GUARD_STR(0x47u, "/app0/sce_sys/param.json").c_str(), "rb");
+    if (!f) f = fopen(PS5_GUARD_STR(0x59u, "/app0/param.json").c_str(), "rb");
+    if (f) {
+        std::string buf(32768, '\0');
+        const size_t n = fread(buf.data(), 1, buf.size(), f);
+        fclose(f);
+        buf.resize(n);
+        if (buf.find(PS5_GUARD_STR(0x6Bu, "\"attributePub\"")) != std::string::npos) mask |= 0x4u;
+        const std::string drm_key = PS5_GUARD_STR(0x7Du, "\"applicationDrmType\"");
+        if (const size_t p = buf.find(drm_key); p != std::string::npos) {
+            const size_t eol = buf.find('\n', p);
+            const std::string line = buf.substr(p, eol == std::string::npos ? buf.size() - p : eol - p);
+            if (line.find(PS5_GUARD_STR(0x8Fu, "\"free\"")) == std::string::npos) mask |= 0x4u;
+        }
+        const std::string zero_ver = PS5_GUARD_STR(0x91u, "0x0000000000000000");
+        const std::string sdk_key = PS5_GUARD_STR(0xA3u, "\"sdkVersion\"");
+        if (const size_t p = buf.find(sdk_key); p != std::string::npos) {
+            const size_t eol = buf.find('\n', p);
+            const std::string line = buf.substr(p, eol == std::string::npos ? buf.size() - p : eol - p);
+            if (line.find(zero_ver) == std::string::npos) mask |= 0x4u;
+        }
+        const std::string req_key = PS5_GUARD_STR(0xB5u, "\"requiredSystemSoftwareVersion\"");
+        if (const size_t p = buf.find(req_key); p != std::string::npos) {
+            const size_t eol = buf.find('\n', p);
+            const std::string line = buf.substr(p, eol == std::string::npos ? buf.size() - p : eol - p);
+            if (line.find(zero_ver) == std::string::npos) mask |= 0x4u;
+        }
+        const std::string title_key = PS5_GUARD_STR(0xC7u, "\"titleName\"");
+        if (buf.find(title_key) != std::string::npos &&
+            buf.find(PS5_GUARD_STR(0xD9u, "Longshot Oberon")) == std::string::npos)
+            mask |= 0x8u;
+    }
+    return mask;
+}
+
+void ps5_fpkg_guard_block(uint32_t mask) {
+    logf("vk: startup check %#x", mask);
+    StartupView view;
+    view.step = PS5_GUARD_STR(0xE1u, "UNOFFICIAL FPKG / REPACK DETECTED");
+    view.title = PS5_GUARD_STR(0xE7u, "PKG Repackaging Is Not Supported");
+    view.left = PS5_GUARD_STR(0xEDu, "Original: MagicBeanDev/Longshot");
+    view.right = PS5_GUARD_STR(0xF3u, "PS5 Oberon: rimidalv333/longshot-oberon");
+    view.hint = PS5_GUARD_STR(0xF9u, "Free & open source. Run the unpacked title folder with your own .nup dump; press PS to exit.");
+    view.fraction = -1.0;
+    startup_screen(&view);
+    for (;;) {
+        uint32_t w = 0, h = 0;
+        window_size(&w, &h);
+        if (w && h) present_image(nullptr, dev.swap_extent.width, dev.swap_extent.height, nullptr);
+        Sleep(100);
+    }
+}
+#undef PS5_GUARD_STR
+}  // namespace
+#endif
+
 bool started_up() {
     if (const char* e = getenv("RX_VK_START_DELAY")) Sleep((DWORD)atoi(e) * 1000);   // (diagnosis: a long start, as the first one is)
     if (!replay_start()) return false;
+#ifdef __PROSPERO__
+    if (const uint32_t fpkg_mask = ps5_fpkg_guard_mask()) ps5_fpkg_guard_block(fpkg_mask);
+#endif
     driver_cache_log("at the start");
     if (prepare_only()) {
         // (three parts: the programs, the pipelines the notes predict, then those they name, on one bar whose total has all three
@@ -1717,6 +1813,7 @@ void mkwvk_close_asked(void) {
     module_ids_flush();
     page_table_census_log("close");   // (the guest pools the page table cannot reach: how many came, vk_memory.cpp)
     pipe_fast_close();                // (Longshot #2991, RX_VK_PIPE_FAST: its summary, vk_draw.cpp)
+    texture_btree_fast_close();       // (Longshot #3001, RX_VK_TEX_BTREE_GET_FAST=check: parity summary, vk_texture.cpp)
     fsr4_close();             // (AMD FSR 4's tuned layers: their background builds stopped first, what they made then saved below)
     pipeline_cache_close();   // (in play: the pipelines made since the last save, kept for the next start)
     if (prep_running.load() && !prepare_stopped()) {

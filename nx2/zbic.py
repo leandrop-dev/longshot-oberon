@@ -17,10 +17,22 @@ DLL = os.path.join(SRC, "zbic.dll" if os.name == "nt" else "zbic.so")
 _lib = None
 
 
+def _loads():
+    # (a library built on another system can be in the tree: the release ships a Linux zbic.so, and a build on macOS or
+    # Windows must not try to load it. Asking the system is what tells: a wrong format raises OSError here)
+    try:
+        ctypes.CDLL(DLL)
+        return True
+    except OSError:
+        return False
+
+
 def _build():
     # (the one that came with the tools is used as it is. This compared file dates, which unpacking a zip can change: the source then
     # looked newer, and reading a .nup needed Microsoft's C library, which a player need not have at that point)
-    if os.path.exists(DLL):
+    # (Windows keeps the DLL the builder copied: its C library need not be loadable inside a build that only
+    # unpacks a .nup, which is why this asks nothing there)
+    if os.path.exists(DLL) and (os.name == "nt" or _loads()):
         return
     srcs = [os.path.join(SRC, "zstd.c"), os.path.join(SRC, "zbic_api.c")]
     cmd = [toolchain.need(toolchain.find("clang", host=True)), *toolchain.native_target(host=True), *toolchain.native_link(host=True),

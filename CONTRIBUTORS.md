@@ -3,6 +3,14 @@
 People who reported, suggested or contributed changes to Longshot Oberon, by release. The upstream projects this port
 builds on are credited in the README.
 
+## 3.2.0
+
+| Contributor | Contribution |
+| --- | --- |
+| [@yimengfan](https://github.com/yimengfan) | Native macOS (Apple Silicon) build support for `build.sh`: Homebrew LLVM/LLD toolchain, BSD tool spellings, `zbic.so` / `liba64emit.so` rebuilt when the shipped Linux ones cannot load (#28) |
+| [@feliperugai](https://github.com/feliperugai) | Faster start with the shaders already prepared: positioned reads of the pipeline notes and a moving loading bar ("Loading pipelines" 24 s at 0% → 12.7 s, #26) |
+| [@thisisdeta](https://github.com/thisisdeta) | Reported the game freezing in the final cutscene instead of reaching "The End" (#24) |
+
 ## 3.1.0
 
 | Contributor | Contribution |

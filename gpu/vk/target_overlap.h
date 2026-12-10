@@ -32,6 +32,13 @@ struct ShiftedOver {
 
     /// Whether they cover an eighth of it or more: its texels there are gone from that memory on the console too
     bool an_eighth() const { return hi > lo && (done + run_hi - run_lo) * 8 >= hi - lo; }
+
+    /// Whether they cover seven eighths of it or more: a target of several layers (the game's 3072 x 3072 x 3 shadow cascades,
+    /// made again a few KB along in their heap), one of whose layers drawn over would leave the others' texels where they were
+    bool most() const { return hi > lo && (done + run_hi - run_lo) * 8 >= (hi - lo) * 7; }
+
+    /// What lets a target go: an eighth for one of one layer, seven eighths for one of several
+    bool gone(bool layered) const { return layered ? most() : an_eighth(); }
 };
 
 } // namespace mkwvk::target_overlap

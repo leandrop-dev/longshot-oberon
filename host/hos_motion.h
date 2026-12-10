@@ -2,7 +2,7 @@
    SDL, host/nn_hid.c hands it to the game's GetSixAxisSensorStates). Header-only, no SDL or Windows, so
    tests/test_motion.py runs it as it is.
 
-   This is Eden's (and yuzu's) motion, the emulators OoT aims right with: SDL's readings turned into the Switch's frame
+   This is Eden's (and yuzu's) motion, the emulators the game aims right with: SDL's readings turned into the Switch's frame
    and units, and the state built as the console builds it, so the game gets what it gets on hardware and does its own
    aiming (it recenters on the camera each time it aims; how the pad is held, in bed or at a desk, does not matter):
    - acceleration in G and angular velocity in turns a second, in the Switch's frame (Eden's sdl_driver.cpp:
@@ -14,10 +14,16 @@
    The gyroscope's resting rate (its bias) is learned while the pad is still on a table (both sensors steady) and
    taken off, and rates under 0.007 turns a second count as none, as the console's standard zero-drift mode does (the
    Motion deadzone row: Low and High are its tight 0.002 and loose 0.01).
-   Motion sensitivity X/Y and Invert motion X/Y scale the angular velocity before it is used: its part about the
-   world's up (the turn, X) and the rest (the tilt, Y). At 100% and not inverted the state is Eden's own. Earlier
-   versions sent a partial state (a yaw rate and a tilt matrix, the rest neutral, spluton's and Link-22's findings in
-   issue 112), and every way the pad could be held at the start needed its own case; the full state needs none.
+   Motion sensitivity X/Y and Invert motion X/Y scale the angular velocity handed out: its part about the world's up
+   (the turn, X) and the rest (the tilt, Y). The orientation handed out is the real filter's, turned about the world's
+   up by the scaled turn's extra and about the pad's right axis by the scaled tilt's extra, each summed as a plain angle
+   from the real orientation's own changes (its heading and tilt, or with the pad on its side, where those can't be told,
+   its turn about the world's up and about the pad's right axis): so the pad's right axis is as high as the real pad's
+   and it stays on gravity however long it is
+   played (integrated from the scaled rates on its own, it leaned further from gravity with each move, as turns and
+   tilts taken in any order do, until aiming went diagonal: #2558). At 100% and not inverted the state is Eden's own. A partial state
+   (a yaw rate and a tilt matrix, the rest neutral) would need its own case for every way the pad could be held at the
+   start; the full state needs none.
 
    The filter, the frame and the orientation matrix follow Eden's src/hid_core/frontend/motion_input.cpp and
    src/input_common/drivers/sdl_driver.cpp (Copyright 2020 yuzu Emulator Project, GPL-2.0-or-later; Copyright 2026 Eden
@@ -47,8 +53,11 @@ typedef struct {
 
 typedef struct {
     float quat[4];        /* x, y, z, w (Eden's order): the real orientation, Eden's filter on the real rates */
-    float quat_out[4];    /* the orientation handed out: integrated from the rates as Motion sensitivity and Invert
-                             motion scale them, with the real filter's drift correction (the same as quat at 100%) */
+    float turn_out, tilt_out;     /* radians: the handed-out orientation's extra turn about the world's up and extra
+                                     tilt about the pad's right axis, over quat's (0 at 100%, not inverted) */
+    float last_turn, last_tilt;   /* quat's heading and tilt at the last reading (when tracked: they could be told) */
+    float last_d[9];              /* quat's orientation matrix at the last reading (when have_last) */
+    int tracked, have_last;
     float real_error[3], integral_error[3];
     float bias[3];        /* turns a second, the Switch's frame */
     float learned_t;      /* seconds of stillness learned from (fast at first, then slowly) */
@@ -80,7 +89,6 @@ static inline void hos_motion_rest(HosMotionState *o) {
 static inline void hos_motion_reset(HosMotion *m) {
     memset(m, 0, sizeof *m);
     m->quat[2] = -1;   /* (Eden's ResetQuaternion: {0, 0, -1, 0}) */
-    m->quat_out[2] = -1;
     m->only_accelerometer = 1;
     m->up[2] = 1;
     hos_motion_rest(&m->out);
@@ -106,16 +114,13 @@ static inline void hos_motion_rate(const HosMotion *m, const float gyro[3], floa
 }
 
 /* Mahony's filter on the real quaternion, Eden's UpdateOrientation (period: seconds; gain 10: the settling of
-   SetOrientationFromAccelerometer). Returns the feedback it added to the rate, in *corr (rad/s, the filter's frame), so
-   the handed-out orientation can lose the same drift. */
-static inline void hos_motion_mahony(HosMotion *m, const float accel[3], const float gyro[3], float period, float gain,
-                                     float corr[3]) {
+   SetOrientationFromAccelerometer) */
+static inline void hos_motion_mahony(HosMotion *m, const float accel[3], const float gyro[3], float period, float gain) {
     const float q1 = m->quat[3], q2 = m->quat[0], q3 = m->quat[1], q4 = m->quat[2];
     const float alen = hos_motion_len(accel);
     float rg[3];
     hos_motion_rate(m, gyro, rg);
     if (gain > 1) rg[0] = rg[1] = rg[2] = 0;
-    corr[0] = corr[1] = corr[2] = 0;
     if ((alen >= 0.75f && alen <= 1.25f) || gain > 1) {
         const float ax = -accel[0] / alen, ay = accel[1] / alen, az = -accel[2] / alen;
         const float vx = 2.0f * (q2 * q4 - q1 * q3);
@@ -129,9 +134,8 @@ static inline void hos_motion_mahony(HosMotion *m, const float accel[3], const f
             memset(m->integral_error, 0, sizeof m->integral_error);
         const float kp = 0.3f, ki = 0.005f;
         const float wp = gain > 1 ? 10 : m->only_accelerometer ? 35 : 1, wi = gain > 1 ? 5 : m->only_accelerometer ? 10 : 1;
-        for (int i = 0; i < 3; i++) corr[i] = wp * kp * e[i] + wi * ki * m->integral_error[i];
+        for (int i = 0; i < 3; i++) rg[i] += wp * kp * e[i] + wi * ki * m->integral_error[i];
     }
-    for (int i = 0; i < 3; i++) rg[i] += corr[i];
     hos_motion_integrate(m->quat, rg, period);
 }
 
@@ -144,6 +148,34 @@ static inline void hos_motion_direction(const float quat[4], float d[9]) {
     d[0] = mm[0], d[1] = mm[1], d[2] = -mm[2];
     d[3] = mm[3], d[4] = mm[4], d[5] = -mm[5];
     d[6] = -mm[6], d[7] = -mm[7], d[8] = mm[8];
+}
+
+static inline float hos_motion_wrap(float a) {   /* (an angle into -pi..pi) */
+    return a - HOS_MOTION_TAU * floorf(a / HOS_MOTION_TAU + 0.5f);
+}
+
+/* An orientation matrix's heading (the level forward's angle about the world's up) and tilt (the forward's angle about
+   the pad's right axis, from level). Its rows are the pad's right, forward and face in the world, whose z is up. 0
+   when the right axis is too near the vertical to tell them (the pad on its side). */
+static inline int hos_motion_heading_tilt(const float d[9], float *heading, float *tilt) {
+    const float h = sqrtf(d[0] * d[0] + d[1] * d[1]);
+    if (h < 0.25f) return 0;
+    const float l[2] = {-d[1] / h, d[0] / h};   /* (level forward: the world's up times the right axis) */
+    const float u[3] = {-d[2] * l[1], d[2] * l[0], d[0] * l[1] - d[1] * l[0]};   /* (the right axis times it) */
+    *heading = atan2f(l[1], l[0]);
+    *tilt = atan2f(d[3] * u[0] + d[4] * u[1] + d[5] * u[2], d[3] * l[0] + d[4] * l[1]);
+    return 1;
+}
+
+/* the handed-out orientation: d tilted by tilt about the pad's right axis (the forward toward the face), then turned
+   by turn about the world's up */
+static inline void hos_motion_turn_tilt(const float d[9], float turn, float tilt, float o[9]) {
+    const float ct = cosf(tilt), st = sinf(tilt), cz = cosf(turn), sz = sinf(turn);
+    float r[9];
+    for (int i = 0; i < 3; i++)
+        r[i] = d[i], r[3 + i] = ct * d[3 + i] + st * d[6 + i], r[6 + i] = ct * d[6 + i] - st * d[3 + i];
+    for (int k = 0; k < 3; k++)
+        o[3 * k] = cz * r[3 * k] - sz * r[3 * k + 1], o[3 * k + 1] = sz * r[3 * k] + cz * r[3 * k + 1], o[3 * k + 2] = r[3 * k + 2];
 }
 
 /* One reading: SDL's accelerometer (m/s^2) and gyroscope (rad/s), dt seconds after the last one. sens_h and sens_v
@@ -217,46 +249,50 @@ static inline int hos_motion_update(HosMotion *m, const float accel_sdl[3], cons
             if (++m->reset_counter > 900) {
                 m->quat[0] = m->quat[1] = m->quat[3] = 0, m->quat[2] = -1;
                 memset(m->integral_error, 0, sizeof m->integral_error);
-                float c[3];
                 for (int it = 0; it < 100 && hos_motion_len(m->real_error) >= 0.01f; it++)
-                    hos_motion_mahony(m, a, g, 0.015f, 10, c);
-                memcpy(m->quat_out, m->quat, sizeof m->quat);   /* (set again from gravity: the handed-out one too) */
+                    hos_motion_mahony(m, a, g, 0.015f, 10);
+                m->turn_out = m->tilt_out = 0, m->tracked = m->have_last = 0;   /* (set again from gravity: the handed-out one too) */
                 m->reset_counter = 0;
             }
         } else {
             m->reset_counter = 0;
         }
     }
-    if (dt > 0) {
-        /* the real filter, then the handed-out orientation: the scaled rates plus the real filter's correction, so it
-           loses the gyro's drift but keeps a scaled or inverted move (the gravity pull acts on the real one only;
-           hckrman101). While only the accelerometer has been seen the two settle together. */
-        const int settling = m->only_accelerometer;
-        float c[3], rs[3];
-        hos_motion_mahony(m, a, g, dt, 1, c);
-        if (settling) {
-            memcpy(m->quat_out, m->quat, sizeof m->quat);
-        } else {
-            /* the scaling in the world's frame (hckrman101): the real rate taken to the world by the real orientation,
-               its vertical part (the turn) scaled by sh and the rest (the tilt) by sv, and brought back to the pad by the
-               handed-out one, so a scaled turn while tilted turns quat_out about its own vertical and does not tip it.
-               Both matrices map the world to the pad (their third column is the world's up seen from the pad). */
-            float dr[9], dq[9], w[3], go[3];
-            hos_motion_direction(m->quat, dr);
-            hos_motion_direction(m->quat_out, dq);
-            {
-                const float sh = sens_h * (inv_h ? -1.0f : 1.0f), sv = sens_v * (inv_v ? -1.0f : 1.0f);
-                for (int i = 0; i < 3; i++) w[i] = dr[i] * g[0] + dr[3 + i] * g[1] + dr[6 + i] * g[2];   /* (dr^T g) */
-                w[0] *= sv, w[1] *= sv, w[2] *= sh;
-                for (int i = 0; i < 3; i++) go[i] = dq[3 * i] * w[0] + dq[3 * i + 1] * w[1] + dq[3 * i + 2] * w[2];
-            }
-            hos_motion_rate(m, go, rs);
-            for (int i = 0; i < 3; i++) rs[i] += c[i];
-            hos_motion_integrate(m->quat_out, rs, dt);
+    if (dt > 0) hos_motion_mahony(m, a, g, dt, 1);
+    /* the handed-out orientation: the real one with the scaled turn's and tilt's extras (while only the accelerometer
+       has been seen, none), summed from the real one's changes: in heading and tilt, a function of the orientation (so
+       its sum has no drift of its own) where they can be told; with the pad on its side, where they can't, the step's
+       turn about the world's up and about the pad's right axis (the right axis is then about the world's up, so the
+       turn is the turn and the tilt's part none) */
+    float d[9];
+    hos_motion_direction(m->quat, d);
+    {
+        float heading, tilt, dturn = 0, dtilt = 0;
+        const int known = hos_motion_heading_tilt(d, &heading, &tilt);
+        if (known && m->tracked) {
+            dturn = hos_motion_wrap(heading - m->last_turn), dtilt = hos_motion_wrap(tilt - m->last_tilt);
+        } else if (m->have_last) {
+            /* (the step's rotation in the world, small: the axial part of d^T last_d, whose rows are the pad's axes) */
+            float r[9];
+            for (int i = 0; i < 3; i++)
+                for (int j = 0; j < 3; j++)
+                    r[3 * i + j] = d[i] * m->last_d[j] + d[3 + i] * m->last_d[3 + j] + d[6 + i] * m->last_d[6 + j];
+            const float w[3] = {0.5f * (r[7] - r[5]), 0.5f * (r[2] - r[6]), 0.5f * (r[3] - r[1])};
+            dturn = w[2], dtilt = w[0] * d[0] + w[1] * d[1];
         }
+        if (m->only_accelerometer) {
+            m->turn_out = m->tilt_out = 0;
+        } else {
+            const float sh = sens_h * (inv_h ? -1.0f : 1.0f), sv = sens_v * (inv_v ? -1.0f : 1.0f);
+            m->turn_out = hos_motion_wrap(m->turn_out + (sh - 1) * dturn);
+            m->tilt_out = hos_motion_wrap(m->tilt_out + (sv - 1) * dtilt);
+        }
+        m->tracked = known, m->have_last = 1;
+        if (known) m->last_turn = heading, m->last_tilt = tilt;
+        memcpy(m->last_d, d, sizeof d);
     }
     memcpy(m->out.accel, a, sizeof a);
     memcpy(m->out.gyro, gs, sizeof gs);
-    hos_motion_direction(m->quat_out, m->out.direction);
+    hos_motion_turn_tilt(d, m->turn_out, m->tilt_out, m->out.direction);
     return 1;
 }

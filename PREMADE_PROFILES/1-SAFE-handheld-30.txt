@@ -1,5 +1,5 @@
-# Longshot Oberon 3.1.0: longshot_env.txt. One NAME=value per line, # for comments. Copy this file into the title folder on
-# the console as longshot_env.txt (replace the old one). Every line here is set the way it was tested for 3.1.0: the ones
+# Longshot Oberon 3.2.0: longshot_env.txt. One NAME=value per line, # for comments. Copy this file into the title folder on
+# the console as longshot_env.txt (replace the old one). Every line here is set the way it was tested for 3.2.0: the ones
 # you can change to taste are marked "yours", the rest are tested values (some of them differ from the code's own default,
 # so keep them in the file even if they look like defaults).
 
@@ -86,7 +86,7 @@ RX_VK_CUBEMAP_EVERY=6
 RX_VK_PIPE_WAIT_MS=6
 
 # ---- built in (no need to set; add a line here only to change one) ----
-# the texture budget (RX_VK_VRAM_MB=1280, max 1024), the game's reserve (HOS_PS5_TEX_RESERVE_MB=768) and emergency
+# the texture budget (RX_VK_VRAM_MB=1280, max dim 1536), the game's reserve (HOS_PS5_TEX_RESERVE_MB=768) and emergency
 # line (HOS_PS5_MEM_LOW_MB=384), the cold store (HOS_PS5_SWAP_AGE=180), the import size (RX_VK_IMPORT_CHUNK_MB=2), the
 # pipelines of areas left behind let go (RX_VK_PIPE_AREAS=3), the recorder thread and the rest. A line in this file
 # wins over them; NAME=0 turns one off.

@@ -353,6 +353,60 @@ volatile int hos_scene_rgba16f = 0;   /* (the scene buffer RGBA16F, not R11G11B1
 volatile uint64_t hos_step_probe = 0;   /* (f_80706be0's object, set by the lifted code when the frame-time hook is in this build; its
                                             +0xd58 is the game clock in 1/60 s: nx2/oot_patches.py) */
 volatile uint32_t hos_frame_seconds_bits = 0;   /* (the frame's seconds as a float's bits for that hook, 0: the game's own step) */
+/* (2026-12-10, MS1) The count after this update's step is never behind the picture the player shows. A cutscene that
+   shows a movie places its cues and its end by the count (f_83b5ec10 reads +760 as its timeline's frame), and the
+   console's player takes a picture only when the count reaches it. Here pictures follow the clock: pictures a slow decode
+   (dav1d on the base PS5's CPU, 105 ms at worst in the ending) or a stalled frame left behind are skipped by
+   host/nn_video.c's catch-up, and the count does not make that time up. In endcutscenecrash.log the ending's
+   Dm_StaffCredit_0005 skipped 102 pictures and its staff-roll card (timeline frame 3892, 64.9 s) came ~1.5 s after its
+   picture; the cutscene is as long as its movie (7343 frames, 7343 pictures), so with the count that far behind it never
+   ended: the movie stopped, Dm_StaffCredit_0007 ("The End") and 0010 (the tapestry) never came, and the game stayed in
+   the stage behind it (adult Link in a void). The sages' cutscene before it was out of step too. The count now steps at
+   least to the time of the newest picture handed out (and one past the stream's last, as the console's count is once the
+   last picture is taken). Never back, so a count ahead of its picture is left as it was; never more than 30 s at once (further behind
+   than that is not this player's movie); and not while two movies hand out pictures (which is whose is not known).
+   Each movie's last picture logs the count it reached. HOS_MOVIE_SYNC=0: the count as before (the line still says how
+   far short it ended) */
+int hos_video_movie_picture(uint32_t *index, int *last, uint32_t *movie);   /* (host/nn_video.c) */
+static uint32_t movie_catch_up(uint64_t player, uint32_t n) {
+    enum { MOST = 1800 };   /* (30 s of 60ths) */
+    static int on = -1;
+    if (on < 0) on = !(getenv("HOS_MOVIE_SYNC") && !atoi(getenv("HOS_MOVIE_SYNC")));
+    uint32_t index = 0, movie = 0;
+    int last = 0;
+    if (!player || !hos_video_movie_picture(&index, &last, &movie)) return n;
+    const uint32_t count = G32(player + 760);   /* (before this update's step: f_83b7c710 has just loaded it) */
+    const uint32_t want = index + (last ? 1u : 0u), next = count + n;
+    const uint32_t behind = want > next ? want - next : 0;
+    const uint32_t step = on && behind && behind <= MOST ? want - count : n;
+    static SRWLOCK lock = SRWLOCK_INIT;
+    static uint32_t seen, catches, added, told_first, told_far, told_last;   /* (by movie number, under the lock) */
+    AcquireSRWLockExclusive(&lock);
+    if (movie != seen) seen = movie, catches = added = 0;
+    if (step != n) catches++, added += step - n;
+    const int first = step != n && told_first != movie, far = behind > MOST && told_far != movie,
+              end = last && told_last != movie;
+    if (first) told_first = movie;
+    if (far) told_far = movie;
+    if (end) told_last = movie;
+    const uint32_t made = catches, gained = added;
+    ReleaseSRWLockExclusive(&lock);
+    if (first)
+        hos_log("vi: a cutscene's movie count %u was %u 60ths behind its picture (%u 60ths in): it follows the picture "
+                "(MS1, HOS_MOVIE_SYNC=0: off)", next, behind, index);
+    if (far) hos_log("vi: a movie count %u is %u 60ths behind the picture (%u 60ths in): left alone, not this movie's (MS1)",
+                     next, behind, index);
+    if (end) {
+        const uint32_t reached = count + step;
+        if (reached >= want)
+            hos_log("vi: a movie's last picture (%u 60ths in): its cutscene count reached %u; %u 60ths made up in %u catch-ups (MS1)",
+                    index, reached, gained, made);
+        else
+            hos_log("vi: a movie's last picture (%u 60ths in): its cutscene count is %u, %u short: a cutscene as long as its "
+                    "movie does not end (MS1%s)", index, reached, want - reached, on ? ", more than 30 s behind" : ", HOS_MOVIE_SYNC=0: off");
+    }
+    return step;
+}
 /* A movie's frame count while the frames' time is given (a Frame rate cap above 60): how many 60ths of a second this update of
    that movie player is worth, the rest carried to its next one, so the count the cutscene's cues are placed by keeps the clock
    as the movie's picture does (issue 1742: the narration ran ahead above 60 fps). 1, the game's own step, otherwise, and with
@@ -369,7 +423,7 @@ uint32_t hos_movie_frames(uint64_t player) {
        normal path - it still needs the pacing) */
     __atomic_store_n(&movie_seen_at, (uint64_t)hos_now_ns(), __ATOMIC_RELAXED);
     const uint32_t bits = __atomic_load_n(&hos_frame_seconds_bits, __ATOMIC_RELAXED);   /* (realtime_step writes it at each present) */
-    if (!bits) return 1;
+    if (!bits) return movie_catch_up(player, 1);
     static SRWLOCK lock = SRWLOCK_INIT;
     static int timed = -1;   /* (these four under the lock) */
     static struct { uint64_t player, used; double part; } carry[PLACES];
@@ -402,7 +456,7 @@ uint32_t hos_movie_frames(uint64_t player) {
         carry[i].part -= n;
     }
     ReleaseSRWLockExclusive(&lock);
-    return n;
+    return movie_catch_up(player, n);   /* (MS1) */
 }
 /* (longshot #1828, 2ae9bffc; HOS_FRAME_CARRY) Whether the carry below keeps the fractions of the game's step per counter: while the
    frames' own time is the step (a cap other than 60), and at a cap of 60 while the rate the game was given (+0x2c8, realtime_step's)

@@ -1364,6 +1364,40 @@ def patch_handheld_knobs(s):
     return s, found
 
 
+# (longshot #3474) Adult Lost Woods sound-stop queue crash: f_833316a0 (sound-stop queue add on x0 = module) pops the
+# module's free list (+0x138) and appends to its queue array (+0x130 / +0x128) without holding the module's nn::os mutex
+# at x0 + 0x30, racing with f_83330fc0 (queue update) which locks x0 + 0x30. Under rapid sound-stop requests, +0x138 is
+# read as NULL and L_8333170c stores through NULL. Wrap f_833316a0 so BOTH its normal return and TAILCALL(f_83331480)
+# execute under module + 0x30 and always unlock on exit (host/nn_os_sync.c hos_sound_stop_queue_lock / hos_guest_mutex_unlock).
+SOUND_STOP_ADD_HEAD = "void f_833316a0(Ctx *__restrict A64_NOESC c) {\n"
+SOUND_STOP_ADD_MARK = "hos_sound_stop_queue_lock("
+SOUND_STOP_ADD_DECL = ("extern int hos_sound_stop_queue_lock(uint64_t module, uint64_t lr);\n"
+                       "extern void hos_guest_mutex_unlock(uint64_t guest, uint64_t lr);\n")
+
+
+def patch_sound_stop_queue(s):
+    """Wrap f_833316a0 with module+0x30 guest mutex (longshot #3474): (text, found)."""
+    if SOUND_STOP_ADD_MARK in s:
+        return s, 1
+    at = _function(s, SOUND_STOP_ADD_HEAD)
+    if at is None:
+        return s, 0
+    start, end = at
+    body = "static void f_833316a0_body(Ctx *__restrict A64_NOESC c) {\n" + s[start + len(SOUND_STOP_ADD_HEAD):end]
+    wrapper = (
+        "\nvoid f_833316a0(Ctx *__restrict A64_NOESC c) {\n"
+        "    const uint64_t _mod = c->x[0], _lr = c->x[30];\n"
+        "    const int _locked = hos_sound_stop_queue_lock(_mod, _lr);   /* (nx2/oot_patches.py, #3474: sound-stop queue lock) */\n"
+        "    f_833316a0_body(c);\n"
+        "    if (_locked) hos_guest_mutex_unlock(_mod + 0x30ull, _lr);\n"
+        "}"
+    )
+    out = s[:start] + body + wrapper + s[end:]
+    if SOUND_STOP_ADD_DECL not in out:
+        out = out.replace('#include "a64.h"\n', '#include "a64.h"\n' + SOUND_STOP_ADD_DECL, 1)
+    return out, 1
+
+
 def patch_file(s, name, protect_hearts=False):
     """One lifted file's patches (apply(), and nx2/chunks.py edit_c, a process per file): (its text, the places counted in it, the
     lines to print). The counts add up over the files; report() decides from the sums"""
@@ -1563,6 +1597,11 @@ def patch_file(s, name, protect_hearts=False):
     if hk != out:
         lines.append("oot_patches: per-subsystem handheld LOD/foliage/fog env switches (HK1) in " + name)
     out = hk
+    ssq, found = patch_sound_stop_queue(out)   # (longshot #3474)
+    counts["sound stop queue"] += found
+    if ssq != out:
+        lines.append("oot_patches: sound-stop queue mutex wrap (#3474) in " + name)
+    out = ssq
     return out, counts, lines
 
 
@@ -1606,6 +1645,8 @@ def report(paths, counts, protect_hearts=False):
         print("oot_patches: WARNING: the actor jobs' null guards were found at %d of 12 places" % total["proc guards"])
     if total["handheld knobs"] != 4:   # (HK1: HOS_HANDHELD_LOD / HOS_HANDHELD_FOLIAGE / HOS_HANDHELD_FOG)
         print("oot_patches: WARNING: the handheld LOD/foliage/fog env switches were found at %d of 4 places" % total["handheld knobs"])
+    if total["sound stop queue"] != 1:   # (longshot #3474: without it Adult Lost Woods can crash on sound-stop queue overflow)
+        print("oot_patches: WARNING: the sound-stop queue add f_833316a0 was found %d times, not once" % total["sound stop queue"])
     if total["job barrier waits"] != len(BARRIER_SITES):   # (longshot #1662: without them the job barriers sleep 20 us, as before)
         print("oot_patches: WARNING: the job barriers were found in %d of %d functions"
               % (total["job barrier waits"], len(BARRIER_SITES)))

@@ -61,7 +61,11 @@ constexpr u32 MESH_FALLBACK_ALLOC_WORD = 4;       // (records taken, past the en
 // a count from the GPU (DrawMeshTasksIndirect, the floor grass) the host knew none, and dispatched no mesh workgroup)
 constexpr u32 MESH_FALLBACK_DISPATCH_WORD = 5;
 constexpr u32 MESH_FALLBACK_HEADER_WORDS = 8;
-constexpr u32 MESH_FALLBACK_RECORD_WORDS = 16u << 20;   // (64 MB: ~47k grass primitives of 31 words are 17 MB)
+// (2026-12-10, LL1: Lon Lon Ranch's white grass) 96 MB, not 64: the floor grass's colour pass d905f52b7517c681 takes 22 words a
+// corner, so 64 MB held 762,600 of the up to 842,772 corners it allocated (lonlonNEW.log fb records: vertexCount 0xba240,
+// alloc 0xcdc14) while its depth pass 6afe3fda3f4b1752 (7 words) drew them all: the blades left out wrote depth and no colour.
+// 96 MB fits 1,143,901 at 22 words. Keep the whole buffer under vk_draw.cpp's 128 MB limit (fallback_buffers_of)
+constexpr u32 MESH_FALLBACK_RECORD_WORDS = 24u << 20;   // (96 MB: ~47k grass primitives of 31 words are 17 MB)
 
 [[nodiscard]] std::vector<u32> EmitSPIRV(const Profile& profile, const RuntimeInfo& runtime_info, IR::Program& program, Bindings& bindings);
 [[nodiscard]] inline std::vector<u32> EmitSPIRV(const Profile& profile, IR::Program& program) {

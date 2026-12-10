@@ -148,8 +148,47 @@ typedef struct {
     int ready_clear;
     int64_t out_ns, gap_worst_ns;    /* when the last picture was handed out; the longest time between two, for the report */
     int64_t gaps[2][4];              /* (HOS_VIDEO_LOG) those times, the movie's first 5 s and after: under 20 ms, 20-50, 50-90, over */
+    uint32_t movie_no;               /* (MS1) the movie's number for hos_video_movie_picture, 0 until its first picture goes out */
     SRWLOCK lock;
 } Dec;
+
+/* (2026-12-10, MS1) The newest picture a decoder handed out, for the cutscene count's catch-up (hos_movie_frames,
+   host/nn_vi.c): the decoder, its movie's number, the picture's time in 60ths of a second from the movie's first
+   picture, whether it is the stream's last, and when it went out. A cutscene that shows a movie places its cues and its
+   end by the movie player's count (f_83b7c710's +760, its timeline's frame). The console's player takes a picture only
+   when that count reaches it, so the count is never behind the picture on screen. Here the pictures follow the clock
+   (dec_acquire's catch-up skips the ones a slow decode or a stalled frame left behind it) and the count does not make
+   that time up: the ending's Dm_StaffCredit_0005 skipped 102 pictures (endcutscenecrash.log), and its cutscene, as long
+   as the movie (7343 frames, 7343 pictures, no margin), never ended: "The End" and the tapestry (Dm_StaffCredit_0007,
+   0010) never came and the game sat in the empty stage behind the movie (adult Link in a void). The decoders' threads
+   write here; nothing is read back from a decoder (it may be gone: only its address is kept, as a name) */
+typedef struct { uint64_t dec; uint32_t movie, index; int last; int64_t at; } MoviePicture;
+static MoviePicture newest_picture, before_it;   /* (the newest decoder's newest picture; another decoder's, before it) */
+static SRWLOCK newest_picture_lock = SRWLOCK_INIT;
+static volatile LONG movie_numbers;
+static void movie_picture_out(Dec *d, int64_t pts, int last) {   /* (d->lock held) */
+    if (!d->movie_no) d->movie_no = (uint32_t)InterlockedIncrement(&movie_numbers);
+    const int64_t from = pts > d->first_pts ? pts - d->first_pts : 0;   /* (pts in ns, as the game's TimeSpan) */
+    MoviePicture p = {(uint64_t)(uintptr_t)d, d->movie_no, (uint32_t)((from * 60 + 500000000) / 1000000000), last != 0,
+                      hos_now_ns()};
+    AcquireSRWLockExclusive(&newest_picture_lock);
+    if (newest_picture.dec != p.dec) before_it = newest_picture;
+    newest_picture = p;
+    ReleaseSRWLockExclusive(&newest_picture_lock);
+}
+/* (MS1) The picture that went out last, when one decoder alone handed out pictures in the last quarter second (a movie
+   plays): its time in 60ths from its movie's first picture, whether it is the last, its movie's number. 0: no movie, or
+   two at once (which picture goes with which player is not known here) */
+int hos_video_movie_picture(uint32_t *index, int *last, uint32_t *movie) {
+    const int64_t now = hos_now_ns(), fresh = 250000000;
+    AcquireSRWLockShared(&newest_picture_lock);
+    const MoviePicture p = newest_picture, q = before_it;
+    ReleaseSRWLockShared(&newest_picture_lock);
+    if (!p.dec || now - p.at > fresh) return 0;
+    if (q.dec && q.dec != p.dec && now - q.at <= fresh) return 0;
+    *index = p.index, *last = p.last, *movie = p.movie;
+    return 1;
+}
 
 /* (longshot) the host objects of the game's pool and decoder objects, by the guest object's address: kept here, not in
    the guest object (guest memory). Few at a time (a movie's decoder and its pools). */
@@ -616,6 +655,7 @@ static void movie_report(Dec *d) {
     d->out_ns = d->gap_worst_ns = 0;
     memset(d->gaps, 0, sizeof d->gaps);
     d->decode_ns = d->decode_worst_ns = d->decoded = d->skipped = d->refused = d->recent_ns = 0;
+    d->movie_no = 0;   /* (MS1: the next movie on this decoder is another, numbered at its first picture) */
 }
 static void pending_push(Dec *d, AVPacket *pkt) {
     Pending *n = (Pending *)calloc(1, sizeof *n);
@@ -892,6 +932,7 @@ static void dec_acquire(Ctx *c) {
     d->slot_pts[slot] = d->last_pts = p->pts;
     d->slot_last[slot] = p->last;
     d->busy[slot] = 1;
+    movie_picture_out(d, p->pts, p->last);   /* (MS1: the cutscene count's catch-up, hos_movie_frames) */
     {   /* (longshot) the time since the picture before it, for the movie's report */
         const int64_t now = hos_now_ns(), gap = d->out_ns ? now - d->out_ns : 0;
         if (gap > d->gap_worst_ns) d->gap_worst_ns = gap;

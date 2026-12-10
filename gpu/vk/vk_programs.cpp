@@ -154,7 +154,9 @@ bool ids_ready() {
         p2.pNext = &ip;
         vkGetPhysicalDeviceProperties2(dev.physical, &p2);
         const std::string cache = program_cache_path();
-        ids.open(cache.substr(0, cache.find_last_of("\\/") + 1) + "longshot_module_ids.bin", program_cache_stamp(),
+        ids.open(cache.substr(0, cache.find_last_of("\\/") + 1) + "longshot_module_ids.bin",
+                 program_cache_stamp() ^ 0x4c4c31ull,   // (LL1: the fallback compute stages' identifiers name old code: learned again)
+                
                  ip.shaderModuleIdentifierAlgorithmUUID);
         logf("vk: module identifiers: %zu known (longshot_module_ids.bin): a learned compute variant's pipeline is made at its "
              "program's create call without its code (RX_VK_MODULE_IDS=0: off)", ids.size());
