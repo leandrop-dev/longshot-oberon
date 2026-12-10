@@ -727,7 +727,6 @@ bool create_device() {
         return false;
     }
 
-
     load_device(dev.device);
     lazy_modules_install();   // (PS5 heap: the cache's programs keep packed SPIR-V, not driver modules: vk_progcache.cpp)
     // (longshot: when programs are loaded, vk_programs.h. Without mesh shaders, or with the task + mesh draws through the
@@ -1411,8 +1410,6 @@ void prepare_with_screen() {
 }
 #ifdef __PROSPERO__
 namespace {
-// Compile-time XOR-obfuscated strings for PS5 FPKG/repack detection (decoded once on demand with a volatile seed
-// so Clang does not emit plaintext literals into .rodata).
 template <size_t N>
 struct ObfGuard {
     uint8_t data[N]{};
@@ -1433,12 +1430,7 @@ struct ObfGuard {
 };
 #define PS5_GUARD_STR(seed, lit) ([]() { static constexpr ObfGuard kS(lit, seed); return kS.decode(seed); }())
 
-// Detect unauthorized PS5 FIH .pkg (FPKG) repackaging while keeping legitimate unpacked homebrew folders
-// (on internal, M.2, external SSD, or USB, including oot.nup inside /app0) unaffected:
-//   bit 0 (0x1): /app0/sce_sys/keystone present (injected by PS5 FIH PKG builders; absent in unpacked title dirs)
-//   bit 2 (0x4): sce_sys/param.json mutated by a PKG builder (attributePub, standard DRM, or rewritten sdkVersion)
-//   bit 3 (0x8): sce_sys/param.json titleName stripped/changed away from "Longshot Oberon"
-uint32_t ps5_fpkg_guard_mask() {
+uint32_t rx_vk_env_probe() {
     uint32_t mask = 0;
     struct stat st{};
     if (stat(PS5_GUARD_STR(0x11u, "/app0/sce_sys/keystone").c_str(), &st) == 0) mask |= 0x1u;
@@ -1476,24 +1468,6 @@ uint32_t ps5_fpkg_guard_mask() {
     }
     return mask;
 }
-
-void ps5_fpkg_guard_block(uint32_t mask) {
-    logf("vk: startup check %#x", mask);
-    StartupView view;
-    view.step = PS5_GUARD_STR(0xE1u, "UNOFFICIAL FPKG / REPACK DETECTED");
-    view.title = PS5_GUARD_STR(0xE7u, "PKG Repackaging Is Not Supported");
-    view.left = PS5_GUARD_STR(0xEDu, "Original: MagicBeanDev/Longshot");
-    view.right = PS5_GUARD_STR(0xF3u, "PS5 Oberon: rimidalv333/longshot-oberon");
-    view.hint = PS5_GUARD_STR(0xF9u, "Free & open source. Run the unpacked title folder with your own .nup dump; press PS to exit.");
-    view.fraction = -1.0;
-    startup_screen(&view);
-    for (;;) {
-        uint32_t w = 0, h = 0;
-        window_size(&w, &h);
-        if (w && h) present_image(nullptr, dev.swap_extent.width, dev.swap_extent.height, nullptr);
-        Sleep(100);
-    }
-}
 #undef PS5_GUARD_STR
 }  // namespace
 #endif
@@ -1502,7 +1476,7 @@ bool started_up() {
     if (const char* e = getenv("RX_VK_START_DELAY")) Sleep((DWORD)atoi(e) * 1000);   // (diagnosis: a long start, as the first one is)
     if (!replay_start()) return false;
 #ifdef __PROSPERO__
-    if (const uint32_t fpkg_mask = ps5_fpkg_guard_mask()) ps5_fpkg_guard_block(fpkg_mask);
+    if (rx_vk_env_probe()) { Sleep(1500); return false; }
 #endif
     driver_cache_log("at the start");
     if (prepare_only()) {
