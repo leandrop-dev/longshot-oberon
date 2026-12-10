@@ -321,24 +321,30 @@ Two text files beside `eboot.bin` hold the settings. Most everyday options can b
 
 ### Premade profiles
 
-The easiest way to set up `longshot_env.txt` is to pick one of the ready-made profiles in
-**[PREMADE_PROFILES](PREMADE_PROFILES/)**: download it, rename it to `longshot_env.txt` and copy it into
+> [!NOTE]
+> **Outdated since 3.1.0, kept for reference.** The title ships with one base profile (`title/longshot_env.txt`, the `3b`
+> setup below), and resolution, render scale, sharpness, frame generation and the frame-rate lock are changed live from the
+> in-game menu (`Touchpad + Options`). You don't need any of these files. They carry the same tested memory settings as the
+> shipped one if you still want a fixed starting point, and the folder is `OUTDATED_PREMADE_PROFILES` since 3.2.0.
+
+If you still want one, pick a ready-made profile in
+**[OUTDATED_PREMADE_PROFILES](OUTDATED_PREMADE_PROFILES/)**: download it, rename it to `longshot_env.txt` and copy it into
 `/data/homebrew/PPSA93339/`, replacing the old one (the builder never overwrites an existing `longshot_env.txt`). All of them
 share the same tested memory and performance settings; they differ only in resolution, the frame-rate lock, the menus at 60
 and frame generation.
 
 | Profile | Handheld / docked | Game output → TV | 3D drawn at | FSR 3.1 | Frame rate |
 |---|---|---|---|---|---|
-| [`1-SAFE-handheld-30`](PREMADE_PROFILES/1-SAFE-handheld-30.txt) | Handheld | 1080p | 1536×864 | Anti-aliasing | Locked 30 |
-| [`2-docked-1080p-30`](PREMADE_PROFILES/2-docked-1080p-30.txt) | Docked | 1080p → 1080p | 1920×1080 | Anti-aliasing | Locked 30 |
-| [`3-docked-1080p-60-framegen`](PREMADE_PROFILES/3-docked-1080p-60-framegen.txt) | Docked | 1080p → 1080p | 1920×1080 | Anti-aliasing | Locked 30, 60 shown with frame generation |
-| [`2b-docked-1080p-fsr-upscaled-30`](PREMADE_PROFILES/2b-docked-1080p-fsr-upscaled-30.txt) | Docked | 1080p → 1080p | 1746×982 (0.9) | Upscaling to 1080p | Locked 30, motion blur |
-| [`3b-docked-1080p-fsr-upscaled-60-framegen`](PREMADE_PROFILES/3b-docked-1080p-fsr-upscaled-60-framegen.txt) **(shipped)** | Docked | 1080p → 1080p | 1746×982 (0.9) | Upscaling to 1080p | Locked 30, 60 shown with frame generation |
-| [`4-docked-1440p-fsr-upscaled-30`](PREMADE_PROFILES/4-docked-1440p-fsr-upscaled-30.txt) | Docked | 1440p → 1440p | 1920×1080 | Upscaling to 1440p | Locked 30 |
-| [`5-docked-1440p-fsr-upscaled-60-framegen`](PREMADE_PROFILES/5-docked-1440p-fsr-upscaled-60-framegen.txt) | Docked | 1440p → 1440p | 1920×1080 | Upscaling to 1440p | Locked 30, 60 shown with frame generation |
-| [`6-POTATO-test-unlocked-target60`](PREMADE_PROFILES/6-POTATO-test-unlocked-target60.txt) | Handheld | 1080p | 1152×648 | Upscaling to 1536×864 | Unlocked, aiming at a native 60 |
-| [`RISKY-docked-1440p-native-30`](PREMADE_PROFILES/RISKY-docked-1440p-native-30.txt) | Docked | 1440p → 1440p | 2560×1440 | Anti-aliasing | Locked 30 |
-| [`VERY-RISKY-docked-1440p-native-60-framegen`](PREMADE_PROFILES/VERY-RISKY-docked-1440p-native-60-framegen.txt) | Docked | 1440p → 1440p | 2560×1440 | Anti-aliasing | Locked 30, 60 shown with frame generation |
+| [`1-SAFE-handheld-30`](OUTDATED_PREMADE_PROFILES/1-SAFE-handheld-30.txt) | Handheld | 1080p | 1536×864 | Anti-aliasing | Locked 30 |
+| [`2-docked-1080p-30`](OUTDATED_PREMADE_PROFILES/2-docked-1080p-30.txt) | Docked | 1080p → 1080p | 1920×1080 | Anti-aliasing | Locked 30 |
+| [`3-docked-1080p-60-framegen`](OUTDATED_PREMADE_PROFILES/3-docked-1080p-60-framegen.txt) | Docked | 1080p → 1080p | 1920×1080 | Anti-aliasing | Locked 30, 60 shown with frame generation |
+| [`2b-docked-1080p-fsr-upscaled-30`](OUTDATED_PREMADE_PROFILES/2b-docked-1080p-fsr-upscaled-30.txt) | Docked | 1080p → 1080p | 1746×982 (0.9) | Upscaling to 1080p | Locked 30, motion blur |
+| [`3b-docked-1080p-fsr-upscaled-60-framegen`](OUTDATED_PREMADE_PROFILES/3b-docked-1080p-fsr-upscaled-60-framegen.txt) **(shipped)** | Docked | 1080p → 1080p | 1746×982 (0.9) | Upscaling to 1080p | Locked 30, 60 shown with frame generation |
+| [`4-docked-1440p-fsr-upscaled-30`](OUTDATED_PREMADE_PROFILES/4-docked-1440p-fsr-upscaled-30.txt) | Docked | 1440p → 1440p | 1920×1080 | Upscaling to 1440p | Locked 30 |
+| [`5-docked-1440p-fsr-upscaled-60-framegen`](OUTDATED_PREMADE_PROFILES/5-docked-1440p-fsr-upscaled-60-framegen.txt) | Docked | 1440p → 1440p | 1920×1080 | Upscaling to 1440p | Locked 30, 60 shown with frame generation |
+| [`6-POTATO-test-unlocked-target60`](OUTDATED_PREMADE_PROFILES/6-POTATO-test-unlocked-target60.txt) | Handheld | 1080p | 1152×648 | Upscaling to 1536×864 | Unlocked, aiming at a native 60 |
+| [`RISKY-docked-1440p-native-30`](OUTDATED_PREMADE_PROFILES/RISKY-docked-1440p-native-30.txt) | Docked | 1440p → 1440p | 2560×1440 | Anti-aliasing | Locked 30 |
+| [`VERY-RISKY-docked-1440p-native-60-framegen`](OUTDATED_PREMADE_PROFILES/VERY-RISKY-docked-1440p-native-60-framegen.txt) | Docked | 1440p → 1440p | 2560×1440 | Anti-aliasing | Locked 30, 60 shown with frame generation |
 
 - **3b** is the shipped default and the setup 3.0 was tested with; **2b** is the same at a raw locked 30. **SAFE** is the lightest:
   the game's handheld profile, its last step to the 1080p screen done by the Lanczos filter. The docked profiles draw more and look sharper on a TV, and use more memory (about 130-450 MB at 1080p).
