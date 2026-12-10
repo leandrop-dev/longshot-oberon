@@ -101,6 +101,9 @@ HOS_KLOG=0
 #RX_VK_OCC_LOG=1
 # when sending a log about hitches, also remove the # here: every frame over 45 ms gets a line of its own
 #RX_VK_SLOW_LOG=45
+# (3.2.0) the memory and CPU statistics every 5 s ([ps5] direct memory / heap / cpu lines) off: gathering them walks the
+# title's whole memory map and stalled a frame every 5-10 s. Set to 1 only when a log needs those lines
+HOS_PS5_CPU=0
 
 # ---- shader cache: don't remove (removing them makes the console prepare its shaders again, hours) ----
 RX_VK_MESH_NOCULL=2c56dc1006942f74
